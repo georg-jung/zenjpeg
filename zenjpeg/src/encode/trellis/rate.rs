@@ -86,6 +86,11 @@ impl RateTable {
     /// The first element is always 0 (we don't store actual codes).
     /// Trellis only uses the second element (size).
     #[inline]
+    /// All code lengths (0 = no code), for building derived lookup tables.
+    pub(crate) fn sizes(&self) -> &[u8; 256] {
+        &self.sizes
+    }
+
     pub fn get_code(&self, symbol: u8) -> (u32, u8) {
         (0, self.sizes[symbol as usize])
     }

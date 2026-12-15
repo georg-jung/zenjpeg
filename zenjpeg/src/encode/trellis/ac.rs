@@ -7,6 +7,7 @@
 
 use super::compat::TrellisConfig;
 use crate::foundation::consts::{DCT_BLOCK_SIZE, JPEG_NATURAL_ORDER};
+use wide::f32x4;
 
 use super::rate::RateTable;
 
@@ -69,6 +70,45 @@ struct Cache {
     pow: (f32, f32, f32),
 }
 
+/// Rates indexed for the vectorized DP: `rev[k][63 - zero_run]` is the exact
+/// rate (Huffman code length + value bits + ZRL codes) of coding candidate
+/// `k` (value bits `k + 1`) after a run of `zero_run` zeros, or +inf where
+/// the original skips the transition (no code assigned). Index 0 is unused.
+struct RateLut {
+    sizes: [u8; 256],
+    rev: [[f32; DCT_BLOCK_SIZE]; 10],
+}
+
+impl RateLut {
+    fn new(ac_table: &RateTable) -> Self {
+        let (_, zrl_size) = ac_table.get_code(0xF0);
+        let mut rev = [[f32::INFINITY; DCT_BLOCK_SIZE]; 10];
+        for (k, row) in rev.iter_mut().enumerate() {
+            let bits = (k + 1) as u8;
+            for zero_run in 0..63usize {
+                if zero_run >= 16 && zrl_size == 0 {
+                    continue;
+                }
+                let (_, code_size) = ac_table.get_code(((zero_run as u8 & 15) << 4) | bits);
+                if code_size == 0 {
+                    continue;
+                }
+                let rate = code_size as usize + bits as usize + (zero_run / 16) * zrl_size as usize;
+                // Exact: rate <= 16 + 10 + 3 * 16.
+                row[63 - zero_run] = rate as f32;
+            }
+        }
+        Self {
+            sizes: *ac_table.sizes(),
+            rev,
+        }
+    }
+}
+
+std::thread_local! {
+    static RATE_LUTS: core::cell::RefCell<alloc::vec::Vec<RateLut>> = const { core::cell::RefCell::new(alloc::vec::Vec::new()) };
+}
+
 std::thread_local! {
     static CACHE: core::cell::RefCell<Option<Cache>> = const { core::cell::RefCell::new(None) };
 }
@@ -112,16 +152,31 @@ pub(crate) fn trellis_quantize_block_with_max_dc(
             });
         }
         let c = slot.as_ref().unwrap();
-        quantize(
-            src,
-            quantized,
-            qtable,
-            ac_table,
-            config,
-            max_dc_val,
-            &c.lambda_tbl,
-            c.pow,
-        );
+        RATE_LUTS.with(|luts| {
+            let mut luts = luts.borrow_mut();
+            let idx = match luts.iter().position(|l| l.sizes == *ac_table.sizes()) {
+                Some(i) => i,
+                None => {
+                    // Few distinct tables per encode (luma/chroma); keep it bounded.
+                    if luts.len() >= 8 {
+                        luts.remove(0);
+                    }
+                    luts.push(RateLut::new(ac_table));
+                    luts.len() - 1
+                }
+            };
+            quantize(
+                src,
+                quantized,
+                qtable,
+                ac_table,
+                config,
+                max_dc_val,
+                &c.lambda_tbl,
+                c.pow,
+                &luts[idx],
+            );
+        });
     });
 }
 
@@ -136,6 +191,7 @@ fn quantize(
     max_dc_val: i32,
     lambda_tbl: &[f32; DCT_BLOCK_SIZE],
     pow: (f32, f32, f32),
+    lut: &RateLut,
 ) {
     // Calculate block norm from AC coefficients (for adaptive lambda)
     let mut norm: f32 = 0.0;
@@ -188,11 +244,15 @@ fn quantize(
     let mut accumulated_zero_dist = [0.0f32; DCT_BLOCK_SIZE];
     let mut accumulated_cost = [0.0f32; DCT_BLOCK_SIZE];
     let mut run_start = [0usize; DCT_BLOCK_SIZE];
-    // Positions (zigzag) holding a nonzero choice so far, ascending; j = 0 is
-    // always a valid predecessor and is handled first.
-    let mut active = [0u8; DCT_BLOCK_SIZE];
-    let mut n_active = 0usize;
-    let (_, zrl_size) = ac_table.get_code(0xF0);
+    // Valid predecessors as structure-of-arrays slots, ascending by position.
+    // Slot 0 is j = 0 (after DC): zero distance 0.0 and cost 0.0, exactly what
+    // the scalar DP uses for j = 0. Padded to a multiple of the vector width.
+    let mut slot_pos = [0u8; DCT_BLOCK_SIZE + 4];
+    let mut slot_zd = [0.0f32; DCT_BLOCK_SIZE + 4];
+    let mut slot_cost = [0.0f32; DCT_BLOCK_SIZE + 4];
+    let mut n_slots = 1usize;
+    let mut first_slot = 0usize;
+    let lane_offset = f32x4::from([0.0, 16.0, 32.0, 48.0]);
 
     for i in 1..DCT_BLOCK_SIZE {
         let z = JPEG_NATURAL_ORDER[i] as usize;
@@ -213,7 +273,8 @@ fn quantize(
         let qval = qval.min(1023);
 
         let num_candidates = (jpeg_nbits(qval as i16) as usize).min(max_candidates);
-        let mut candidates = [(0i32, 0u8, 0.0f32); 16];
+        let mut cand_val = [0i32; 10];
+        let mut cand_dist = [0.0f32; 10];
         for k in 0..num_candidates {
             let candidate_val = if k < num_candidates - 1 {
                 (2 << k) - 1
@@ -221,69 +282,76 @@ fn quantize(
                 qval
             };
             let delta = candidate_val * q - x;
-            let dist = (delta as f32).powi(2) * lambda * lambda_tbl[z];
-            candidates[k] = (candidate_val, (k + 1) as u8, dist);
+            cand_val[k] = candidate_val;
+            cand_dist[k] = (delta as f32).powi(2) * lambda * lambda_tbl[z];
         }
 
-        let mut best_cost = f32::MAX;
-        let mut best_val = 0i16;
-        let mut best_j = 0usize;
-        let mut found = false;
+        // Predecessors j >= j_start (positions are ascending; j_start only grows).
         let j_start = i.saturating_sub(max_lookback);
-        let zd_prev = accumulated_zero_dist[i - 1];
+        while first_slot < n_slots && (slot_pos[first_slot] as usize) < j_start {
+            first_slot += 1;
+        }
 
-        // Same predecessor order as the dense loop: j = 0 (if in range), then
-        // ascending nonzero positions.
-        let mut visit = |j: usize, best_cost: &mut f32| {
-            let zero_run = i - 1 - j;
-            let zrl_cost = if zero_run >= 16 {
-                if zrl_size == 0 {
-                    return;
-                }
-                (zero_run / 16) * zrl_size as usize
-            } else {
-                0
-            };
-            let run_mod_16 = zero_run & 15;
-            let zero_run_dist = zd_prev - accumulated_zero_dist[j];
-            let prev_cost = if j == 0 { 0.0 } else { accumulated_cost[j] };
+        // Vectorized over 4 predecessors at a time. Each lane keeps its own
+        // first minimum (strict <, visiting its predecessors ascending and
+        // candidates ascending), which with the final reduction below gives
+        // exactly the scalar DP's first minimum in (j, k) order. Per lane the
+        // cost is evaluated in the scalar order ((rate + dist) + zero_run_dist)
+        // + prev_cost, so values are bit-identical.
+        let base = DCT_BLOCK_SIZE - i; // base + j == 63 - (i - 1 - j)
+        let zd_prev = f32x4::splat(accumulated_zero_dist[i - 1]);
+        let mut best = f32x4::splat(f32::MAX);
+        let mut best_ak = f32x4::splat(0.0);
+        let mut a = first_slot;
+        while a < n_slots {
+            let lanes = (n_slots - a).min(4);
+            let zrd = zd_prev - f32x4::from(<[f32; 4]>::try_from(&slot_zd[a..a + 4]).unwrap());
+            let prev = f32x4::from(<[f32; 4]>::try_from(&slot_cost[a..a + 4]).unwrap());
+            let mut idx = [0usize; 4];
+            for l in 0..4 {
+                idx[l] = base + slot_pos[a + l] as usize;
+            }
+            let ak_base = lane_offset + f32x4::splat((a * 16) as f32);
             for k in 0..num_candidates {
-                let (candidate_val, candidate_bits, candidate_dist) = candidates[k];
-                let symbol = ((run_mod_16 as u8) << 4) | candidate_bits;
-                let (_, code_size) = ac_table.get_code(symbol);
-                if code_size == 0 {
-                    continue;
+                let row = &lut.rev[k];
+                let mut r = [f32::INFINITY; 4];
+                for l in 0..lanes {
+                    r[l] = row[idx[l]];
                 }
-                let rate = code_size as usize + candidate_bits as usize + zrl_cost;
-                let cost = rate as f32 + candidate_dist + zero_run_dist + prev_cost;
-                if cost < *best_cost {
-                    *best_cost = cost;
-                    best_val = (candidate_val as i16) * sign;
-                    best_j = j;
-                    found = true;
-                }
+                let cost = ((f32x4::from(r) + f32x4::splat(cand_dist[k])) + zrd) + prev;
+                let better = cost.simd_lt(best);
+                best = better.select(cost, best);
+                best_ak = better.select(ak_base + f32x4::splat(k as f32), best_ak);
             }
-        };
-        if j_start == 0 {
-            visit(0, &mut best_cost);
+            a += 4;
         }
-        for &j in &active[..n_active] {
-            let j = j as usize;
-            if j >= j_start {
-                visit(j, &mut best_cost);
+        let costs = best.to_array();
+        let aks = best_ak.to_array();
+        let mut best_cost = f32::MAX;
+        let mut best_index = f32::MAX;
+        for l in 0..4 {
+            if costs[l] < best_cost
+                || (costs[l] == best_cost && costs[l] < f32::MAX && aks[l] < best_index)
+            {
+                best_cost = costs[l];
+                best_index = aks[l];
             }
         }
+
         accumulated_cost[i] = best_cost;
-        if found {
-            quantized[z] = best_val;
-            run_start[i] = best_j;
-        } else {
-            // No candidate improved on f32::MAX (only possible with missing
-            // Huffman codes): the original leaves quantized[z] untouched.
+        if best_cost < f32::MAX {
+            let ak = best_index as usize;
+            let (slot, k) = (ak / 16, ak % 16);
+            quantized[z] = (cand_val[k] as i16) * sign;
+            run_start[i] = slot_pos[slot] as usize;
         }
+        // else: no transition improved on f32::MAX; like the scalar DP, leave
+        // quantized[z] and run_start[i] untouched.
         if quantized[z] != 0 {
-            active[n_active] = i as u8;
-            n_active += 1;
+            slot_pos[n_slots] = i as u8;
+            slot_zd[n_slots] = accumulated_zero_dist[i];
+            slot_cost[n_slots] = accumulated_cost[i];
+            n_slots += 1;
         }
     }
 
@@ -293,7 +361,7 @@ fn quantize(
     };
     let mut best_cost = accumulated_zero_dist[DCT_BLOCK_SIZE - 1] + eob_cost;
     let mut last_coeff_idx = 0;
-    for &i in &active[..n_active] {
+    for &i in &slot_pos[1..n_slots] {
         let i = i as usize;
         let tail_zero_dist = accumulated_zero_dist[DCT_BLOCK_SIZE - 1] - accumulated_zero_dist[i];
         let mut cost = accumulated_cost[i] + tail_zero_dist;
