@@ -60,7 +60,7 @@ use crate::types::{PixelFormat, Subsampling};
 
 // Trellis quantization support
 use crate::encode::trellis::TrellisConfig;
-use crate::encode::trellis::TrellisContext;
+use crate::encode::trellis::{TrellisContext, TrellisQuantTable};
 use crate::foundation::consts::JPEG_ZIGZAG_ORDER;
 
 /// Quantization context: groups all quantization tables and bias parameters.
@@ -455,6 +455,7 @@ fn quantize_chroma_blocks(
         }
 
         let ctx = trellis_ctx.unwrap();
+        let trellis_quant = TrellisQuantTable::new(quant_values);
         let out_base = output.len();
         output.resize(out_base + pending.len(), [0i16; DCT_BLOCK_SIZE]);
         let out_slice = &mut output[out_base..];
@@ -478,7 +479,7 @@ fn quantize_chroma_blocks(
                     let dct_arr = dct.to_array();
                     let natural = ctx.quantize_block_with_max_dc(
                         &dct_arr,
-                        quant_values,
+                        &trellis_quant,
                         aq_strength,
                         is_luma,
                         max_dc_val,
@@ -493,6 +494,7 @@ fn quantize_chroma_blocks(
         return;
     }
 
+    let trellis_quant = use_trellis.then(|| TrellisQuantTable::new(quant_values));
     for (i, dct) in pending.iter().enumerate() {
         // Store raw DC if DC trellis is enabled (scaled by 64 for trellis compatibility)
         if let Some(dc_raw) = dc_raw_output.as_deref_mut() {
@@ -516,7 +518,7 @@ fn quantize_chroma_blocks(
             let dct_arr = dct.to_array();
             let natural = trellis_ctx.unwrap().quantize_block_with_max_dc(
                 &dct_arr,
-                quant_values,
+                trellis_quant.as_ref().unwrap(),
                 aq_strength,
                 is_luma,
                 max_dc_val,
@@ -2230,7 +2232,7 @@ impl StripProcessor {
                     }
 
                     let ctx = self.trellis_ctx.as_ref().unwrap();
-                    let qvals = &self.quant.y_quant.values;
+                    let trellis_quant = TrellisQuantTable::new(&self.quant.y_quant.values);
                     let out_base = self.y_blocks.len();
                     self.y_blocks
                         .resize(out_base + pending_y.len(), [0i16; DCT_BLOCK_SIZE]);
@@ -2246,7 +2248,7 @@ impl StripProcessor {
                                 let dct_arr = pending_y[i].to_array();
                                 let natural = ctx.quantize_block_with_max_dc(
                                     &dct_arr,
-                                    qvals,
+                                    &trellis_quant,
                                     aq_strength,
                                     y_is_luma,
                                     max_dc_val,
@@ -2262,6 +2264,8 @@ impl StripProcessor {
                 }
             } else {
                 let quant = &self.quant;
+                let trellis_quant =
+                    use_trellis.then(|| TrellisQuantTable::new(&quant.y_quant.values));
                 // Default fast path — unchanged from before boundary-RD was added.
                 for (i, dct) in pending_y.iter().enumerate() {
                     // Use get() with fallback to avoid branch on common path
@@ -2282,7 +2286,7 @@ impl StripProcessor {
                             .unwrap()
                             .quantize_block_with_max_dc(
                                 &dct_arr,
-                                &quant.y_quant.values,
+                                trellis_quant.as_ref().unwrap(),
                                 aq_strength,
                                 y_is_luma,
                                 max_dc_val,

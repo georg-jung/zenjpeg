@@ -1,12 +1,12 @@
 //! Trellis quantization engine: rate tables, block quantization, and the
 //! per-block AQ→lambda coupling path.
 //!
-//! - Core block quantization ([`hybrid_quantize_block`]) — DCT f32 →
+//! - Standalone block quantization ([`hybrid_quantize_block`]) — DCT f32 →
 //!   trellis DP with a caller-provided [`TrellisConfig`]
 //! - Encoder integration (`TrellisContext`) — applies
 //!   [`AqCoupling`](super::compat::AqCoupling) per block when active
 
-use super::ac::trellis_quantize_block_with_max_dc;
+use super::ac::{AcRateLut, LambdaScales, TrellisQuantTable, trellis_quantize_block_prepared};
 use super::compat::TrellisConfig;
 use super::{RateTable, trellis_quantize_block};
 use crate::encode::dct::forward_dct_8x8;
@@ -70,9 +70,10 @@ pub fn dct_f32_to_i32(coeffs: &[f32; DCT_BLOCK_SIZE]) -> [i32; DCT_BLOCK_SIZE] {
 
 /// Hybrid quantization: jpegli AQ + mozjpeg trellis.
 ///
-/// Runs trellis quantization with a pre-configured lambda. The caller
-/// (typically `TrellisContext::quantize_block`) is responsible for
-/// computing any AQ-adjusted [`TrellisConfig`] before calling this function.
+/// Runs trellis quantization with a pre-configured lambda. The caller is
+/// responsible for computing any AQ-adjusted [`TrellisConfig`] before calling
+/// this function. The encoder uses `TrellisContext`, which prebuilds the
+/// per-table data instead of rebuilding it per call.
 ///
 /// # Arguments
 /// * `dct_coeffs` - DCT coefficients in f32 (jpegli format)
@@ -82,6 +83,7 @@ pub fn dct_f32_to_i32(coeffs: &[f32; DCT_BLOCK_SIZE]) -> [i32; DCT_BLOCK_SIZE] {
 ///
 /// # Returns
 /// Quantized coefficients ready for entropy coding
+#[allow(dead_code)] // public with `__test-utils`; the encoder uses `TrellisContext`
 pub fn hybrid_quantize_block(
     dct_coeffs: &[f32; DCT_BLOCK_SIZE],
     base_quant: &[u16; DCT_BLOCK_SIZE],
@@ -122,7 +124,8 @@ pub(crate) fn quantize_block_dispatch(
     trellis_ctx: Option<&TrellisContext>,
 ) -> [i16; DCT_BLOCK_SIZE] {
     if let Some(ctx) = trellis_ctx {
-        ctx.quantize_block(dct, quant_values, aq_strength, is_luma)
+        let quant = TrellisQuantTable::new(quant_values);
+        ctx.quantize_block(dct, &quant, aq_strength, is_luma)
     } else {
         quant::quantize_block_with_zero_bias_simd(dct, quant_values, zero_bias, aq_strength)
     }
@@ -134,13 +137,18 @@ pub(crate) fn quantize_block_dispatch(
 
 /// Quantization context for trellis mode.
 ///
-/// Holds pre-built Huffman rate tables plus the [`TrellisConfig`]. When the
+/// Holds pre-built Huffman rate tables (and the AC trellis' rate lookups
+/// derived from them) plus the [`TrellisConfig`]. When the
 /// config's [`AqCoupling`](super::compat::AqCoupling) is active, the
 /// per-block lambda is adjusted from the block's AQ strength; otherwise the
 /// config applies verbatim (classic fixed-lambda mozjpeg behaviour).
 pub(crate) struct TrellisContext {
     rate_tables: StandardRateTables,
+    luma_ac_lut: AcRateLut,
+    chroma_ac_lut: AcRateLut,
     config: TrellisConfig,
+    /// Lambda powers of `config`, reused for blocks whose scales it matches.
+    lambda: LambdaScales,
 }
 
 impl std::fmt::Debug for TrellisContext {
@@ -154,9 +162,13 @@ impl std::fmt::Debug for TrellisContext {
 impl TrellisContext {
     /// Creates a trellis quantization context.
     pub(crate) fn new(config: TrellisConfig) -> Self {
+        let rate_tables = StandardRateTables::new();
         Self {
-            rate_tables: StandardRateTables::new(),
+            luma_ac_lut: AcRateLut::new(&rate_tables.luma_ac),
+            chroma_ac_lut: AcRateLut::new(&rate_tables.chroma_ac),
+            rate_tables,
             config,
+            lambda: LambdaScales::new(&config),
         }
     }
 
@@ -164,13 +176,13 @@ impl TrellisContext {
     ///
     /// # Arguments
     /// * `dct_coeffs` - DCT coefficients
-    /// * `quant` - Quantization table
+    /// * `quant` - Quantization table, prepared once per table
     /// * `aq_strength` - Per-block AQ strength (used when AQ coupling is active)
     /// * `is_luma` - True for Y component, false for Cb/Cr
     pub(crate) fn quantize_block(
         &self,
         dct_coeffs: &[f32; DCT_BLOCK_SIZE],
-        quant: &[u16; DCT_BLOCK_SIZE],
+        quant: &TrellisQuantTable,
         aq_strength: f32,
         is_luma: bool,
     ) -> [i16; DCT_BLOCK_SIZE] {
@@ -182,28 +194,32 @@ impl TrellisContext {
     pub(crate) fn quantize_block_with_max_dc(
         &self,
         dct_coeffs: &[f32; DCT_BLOCK_SIZE],
-        quant: &[u16; DCT_BLOCK_SIZE],
+        quant: &TrellisQuantTable,
         aq_strength: f32,
         is_luma: bool,
         max_dc_val: i32,
     ) -> [i16; DCT_BLOCK_SIZE] {
-        let ac_table = if is_luma {
-            &self.rate_tables.luma_ac
+        let lut = if is_luma {
+            &self.luma_ac_lut
         } else {
-            &self.rate_tables.chroma_ac
+            &self.chroma_ac_lut
         };
 
         let trellis_config = self.block_config(aq_strength, !is_luma);
-        if max_dc_val == 1023 {
-            return hybrid_quantize_block(dct_coeffs, quant, ac_table, &trellis_config);
-        }
+        // Reuse the precomputed powers unless AQ coupling changed scale1.
+        let lambda = if trellis_config.lambda_log_scale1 == self.config.lambda_log_scale1 {
+            self.lambda
+        } else {
+            LambdaScales::new(&trellis_config)
+        };
         let dct_i32 = dct_f32_to_i32(dct_coeffs);
         let mut quantized = [0i16; DCT_BLOCK_SIZE];
-        trellis_quantize_block_with_max_dc(
+        trellis_quantize_block_prepared(
             &dct_i32,
             &mut quantized,
             quant,
-            ac_table,
+            lut,
+            lambda,
             &trellis_config,
             max_dc_val,
         );
@@ -291,6 +307,12 @@ pub(crate) fn quantize_all_blocks_xyb_with_aq(
     let mut x_blocks = crate::foundation::alloc::try_alloc_dct_blocks(num_xy_blocks, "x_blocks")?;
     let mut y_blocks = crate::foundation::alloc::try_alloc_dct_blocks(num_xy_blocks, "y_blocks")?;
     let mut b_blocks = crate::foundation::alloc::try_alloc_dct_blocks(num_b_blocks, "b_blocks")?;
+    // Trellis distortion weights, built once per table.
+    let (x_tq, y_tq, b_tq) = (
+        TrellisQuantTable::new(&x_quant.values),
+        TrellisQuantTable::new(&y_quant.values),
+        TrellisQuantTable::new(&b_quant.values),
+    );
 
     for mcu_y in 0..mcu_rows {
         for mcu_x in 0..mcu_cols {
@@ -311,7 +333,7 @@ pub(crate) fn quantize_all_blocks_xyb_with_aq(
 
                     // X is luma-like in XYB, dampen=1.0
                     let x_quant_coeffs = if let Some(ctx) = trellis_ctx {
-                        ctx.quantize_block(&x_dct, &x_quant.values, aq_strength, true)
+                        ctx.quantize_block(&x_dct, &x_tq, aq_strength, true)
                     } else {
                         quant::quantize_block(&x_dct, &x_quant.values)
                     };
@@ -333,7 +355,7 @@ pub(crate) fn quantize_all_blocks_xyb_with_aq(
 
                     // Y is the primary luma channel in XYB, dampen=1.0
                     let y_quant_coeffs = if let Some(ctx) = trellis_ctx {
-                        ctx.quantize_block(&y_dct, &y_quant.values, aq_strength, true)
+                        ctx.quantize_block(&y_dct, &y_tq, aq_strength, true)
                     } else {
                         quant::quantize_block(&y_dct, &y_quant.values)
                     };
@@ -362,7 +384,7 @@ pub(crate) fn quantize_all_blocks_xyb_with_aq(
 
             // B is chroma-like (blue channel), is_luma=false
             let b_quant_coeffs = if let Some(ctx) = trellis_ctx {
-                ctx.quantize_block(&b_dct, &b_quant.values, b_aq_strength, false)
+                ctx.quantize_block(&b_dct, &b_tq, b_aq_strength, false)
             } else {
                 quant::quantize_block(&b_dct, &b_quant.values)
             };
@@ -447,6 +469,45 @@ mod tests {
         let luma = c.compute_adjustment(0.5, false);
         let chroma = c.compute_adjustment(0.5, true);
         assert!((chroma - luma * 0.5).abs() < 1e-6);
+    }
+
+    /// The context's prebuilt tables and lambda powers (reused, or rebuilt
+    /// when AQ coupling changes scale1) give the standalone trellis result.
+    #[test]
+    fn context_matches_standalone_trellis() {
+        let coupled = TrellisConfig {
+            aq_coupling: AqCoupling {
+                scale: -4.0,
+                ..AqCoupling::OFF
+            },
+            ..TrellisConfig::default()
+        };
+        let qtable: [u16; DCT_BLOCK_SIZE] = core::array::from_fn(|i| 2 + (i % 13) as u16);
+        let quant = TrellisQuantTable::new(&qtable);
+        for cfg in [TrellisConfig::default(), coupled] {
+            let ctx = TrellisContext::new(cfg);
+            for (n, aq) in [0.0f32, 0.05, 0.3, 0.9].into_iter().enumerate() {
+                let dct: [f32; DCT_BLOCK_SIZE] =
+                    core::array::from_fn(|i| ((i * 37 + n * 11) % 23) as f32 * 3.0 - 33.0);
+                for is_luma in [true, false] {
+                    let rt = if is_luma {
+                        RateTable::standard_luma_ac()
+                    } else {
+                        RateTable::standard_chroma_ac()
+                    };
+                    let mut want = [0i16; DCT_BLOCK_SIZE];
+                    let block_cfg = ctx.block_config(aq, !is_luma);
+                    trellis_quantize_block(
+                        &dct_f32_to_i32(&dct),
+                        &mut want,
+                        &qtable,
+                        &rt,
+                        &block_cfg,
+                    );
+                    assert_eq!(ctx.quantize_block(&dct, &quant, aq, is_luma), want);
+                }
+            }
+        }
     }
 
     #[test]
