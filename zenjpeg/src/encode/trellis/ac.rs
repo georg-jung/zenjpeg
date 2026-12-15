@@ -60,6 +60,19 @@ pub fn trellis_quantize_block(
 /// XYB uses SOF1 (extended sequential/progressive) whose scaled dynamic range
 /// requires up to 14-bit DC magnitudes (`16383`). AC coefficients remain
 /// clamped to `1023` to fit standard 10-bit JPEG AC size categories.
+/// Per-qtable and per-config constants, cached across blocks (bit-exact:
+/// identical computations, done once instead of per block).
+struct Cache {
+    qtable: [u16; DCT_BLOCK_SIZE],
+    lambda_tbl: [f32; DCT_BLOCK_SIZE],
+    scales: (f32, f32),
+    pow: (f32, f32, f32),
+}
+
+std::thread_local! {
+    static CACHE: core::cell::RefCell<Option<Cache>> = const { core::cell::RefCell::new(None) };
+}
+
 #[allow(clippy::needless_range_loop)]
 pub(crate) fn trellis_quantize_block_with_max_dc(
     src: &[i32; DCT_BLOCK_SIZE],
@@ -69,15 +82,61 @@ pub(crate) fn trellis_quantize_block_with_max_dc(
     config: &TrellisConfig,
     max_dc_val: i32,
 ) {
-    // Calculate per-coefficient lambda weights: 1/q^2
-    // Note: C mozjpeg has CSF weights but mode=1 is hardcoded, which always
-    // uses flat weights.
-    let mut lambda_tbl = [0.0f32; DCT_BLOCK_SIZE];
-    for i in 0..DCT_BLOCK_SIZE {
-        let q = qtable[i] as f32;
-        lambda_tbl[i] = 1.0 / (q * q);
-    }
+    CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let scales = (config.lambda_log_scale1, config.lambda_log_scale2);
+        let stale = match slot.as_ref() {
+            Some(c) => {
+                c.qtable != *qtable
+                    || c.scales.0.to_bits() != scales.0.to_bits()
+                    || c.scales.1.to_bits() != scales.1.to_bits()
+            }
+            None => true,
+        };
+        if stale {
+            let mut lambda_tbl = [0.0f32; DCT_BLOCK_SIZE];
+            for i in 0..DCT_BLOCK_SIZE {
+                let q = qtable[i] as f32;
+                lambda_tbl[i] = 1.0 / (q * q);
+            }
+            let pow = (
+                2.0_f32.powf(config.lambda_log_scale1),
+                2.0_f32.powf(config.lambda_log_scale2),
+                2.0_f32.powf(config.lambda_log_scale1 - 12.0),
+            );
+            *slot = Some(Cache {
+                qtable: *qtable,
+                lambda_tbl,
+                scales,
+                pow,
+            });
+        }
+        let c = slot.as_ref().unwrap();
+        quantize(
+            src,
+            quantized,
+            qtable,
+            ac_table,
+            config,
+            max_dc_val,
+            &c.lambda_tbl,
+            c.pow,
+        );
+    });
+}
 
+#[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+#[inline]
+fn quantize(
+    src: &[i32; DCT_BLOCK_SIZE],
+    quantized: &mut [i16; DCT_BLOCK_SIZE],
+    qtable: &[u16; DCT_BLOCK_SIZE],
+    ac_table: &RateTable,
+    config: &TrellisConfig,
+    max_dc_val: i32,
+    lambda_tbl: &[f32; DCT_BLOCK_SIZE],
+    pow: (f32, f32, f32),
+) {
     // Calculate block norm from AC coefficients (for adaptive lambda)
     let mut norm: f32 = 0.0;
     for i in 1..DCT_BLOCK_SIZE {
@@ -86,23 +145,13 @@ pub(crate) fn trellis_quantize_block_with_max_dc(
     }
     norm /= 63.0;
 
-    // Calculate lambda using mozjpeg's formula
-    // lambda = 2^scale1 * lambda_base / (2^scale2 + norm)
-    // In mode 1, lambda_base = 1.0
     let lambda = if config.lambda_log_scale2 > 0.0 {
-        let scale1 = 2.0_f32.powf(config.lambda_log_scale1);
-        let scale2 = 2.0_f32.powf(config.lambda_log_scale2);
-        scale1 / (scale2 + norm)
+        pow.0 / (pow.1 + norm)
     } else {
-        2.0_f32.powf(config.lambda_log_scale1 - 12.0)
+        pow.2
     };
 
-    // State for dynamic programming
-    let mut accumulated_zero_dist = [0.0f32; DCT_BLOCK_SIZE];
-    let mut accumulated_cost = [0.0f32; DCT_BLOCK_SIZE];
-    let mut run_start = [0usize; DCT_BLOCK_SIZE];
-
-    // Quantize DC coefficient (simple rounding - DC trellis is optional)
+    // DC: simple rounding.
     {
         let x = src[0].abs();
         let sign = if src[0] < 0 { -1i16 } else { 1i16 };
@@ -111,157 +160,152 @@ pub(crate) fn trellis_quantize_block_with_max_dc(
         quantized[0] = (qval as i16) * sign;
     }
 
-    // Initialize state
-    accumulated_zero_dist[0] = 0.0;
-    accumulated_cost[0] = 0.0;
-
-    // ===== Speed Optimization: Adaptive Search Limiting =====
-    //
-    // Trellis quantization has O(n²) complexity due to the predecessor search.
-    // For high-entropy blocks (many non-zero coefficients at high quality),
-    // this becomes slow. We detect such blocks and limit the search.
-    //
-    // Only significant for Q80-100 on noisy images; at lower quality most
-    // blocks have few non-zero coefficients anyway.
-    let (max_lookback, max_candidates) = {
-        let mut nonzero_count = 0i32;
-        for i in 1..DCT_BLOCK_SIZE {
-            let z = JPEG_NATURAL_ORDER[i] as usize;
-            let x = src[z].abs();
-            let q = 8 * qtable[z] as i32;
-            if (x + q / 2) / q > 0 {
-                nonzero_count += 1;
-            }
-        }
-        config.speed_mode.get_limits(nonzero_count)
-    };
-
-    // Process AC coefficients in zigzag order (positions 1 to 63)
+    // One pass in zigzag order: magnitudes, steps and rounded quotients,
+    // computed once (the original divided twice).
+    let mut xs = [0i32; DCT_BLOCK_SIZE];
+    let mut qs = [0i32; DCT_BLOCK_SIZE];
+    let mut qvals = [0i32; DCT_BLOCK_SIZE];
+    let mut nonzero_count = 0i32;
     for i in 1..DCT_BLOCK_SIZE {
         let z = JPEG_NATURAL_ORDER[i] as usize;
         let x = src[z].abs();
-        let sign = if src[z] < 0 { -1i16 } else { 1i16 };
         let q = 8 * qtable[z] as i32;
+        let qval = (x + q / 2) / q;
+        xs[i] = x;
+        qs[i] = q;
+        qvals[i] = qval;
+        nonzero_count += i32::from(qval > 0);
+    }
+    if nonzero_count == 0 {
+        // Every AC coefficient rounds to zero: the DP can only choose zeros.
+        for i in 1..DCT_BLOCK_SIZE {
+            quantized[JPEG_NATURAL_ORDER[i] as usize] = 0;
+        }
+        return;
+    }
+    let (max_lookback, max_candidates) = config.speed_mode.get_limits(nonzero_count);
 
-        // Distortion from zeroing this coefficient
+    let mut accumulated_zero_dist = [0.0f32; DCT_BLOCK_SIZE];
+    let mut accumulated_cost = [0.0f32; DCT_BLOCK_SIZE];
+    let mut run_start = [0usize; DCT_BLOCK_SIZE];
+    // Positions (zigzag) holding a nonzero choice so far, ascending; j = 0 is
+    // always a valid predecessor and is handled first.
+    let mut active = [0u8; DCT_BLOCK_SIZE];
+    let mut n_active = 0usize;
+    let (_, zrl_size) = ac_table.get_code(0xF0);
+
+    for i in 1..DCT_BLOCK_SIZE {
+        let z = JPEG_NATURAL_ORDER[i] as usize;
+        let x = xs[i];
+        let sign = if src[z] < 0 { -1i16 } else { 1i16 };
+        let q = qs[i];
+
         let zero_dist = (x as f32).powi(2) * lambda * lambda_tbl[z];
         accumulated_zero_dist[i] = zero_dist + accumulated_zero_dist[i - 1];
 
-        // Quantized value with rounding
-        let qval = (x + q / 2) / q;
-
+        let qval = qvals[i];
         if qval == 0 {
-            // Coefficient rounds to zero - no choice needed
             quantized[z] = 0;
             accumulated_cost[i] = f32::MAX;
             run_start[i] = i - 1;
             continue;
         }
-
-        // Clamp to valid range (10 bits for 8-bit JPEG)
         let qval = qval.min(1023);
 
-        // Generate candidate quantized values
-        // Candidates are: 1, 3, 7, 15, ..., (2^k - 1), and the rounded value
         let num_candidates = (jpeg_nbits(qval as i16) as usize).min(max_candidates);
-        let mut candidates = [(0i32, 0u8, 0.0f32); 16]; // (value, bits, distortion)
-
+        let mut candidates = [(0i32, 0u8, 0.0f32); 16];
         for k in 0..num_candidates {
             let candidate_val = if k < num_candidates - 1 {
-                (2 << k) - 1 // 1, 3, 7, 15, ...
+                (2 << k) - 1
             } else {
                 qval
             };
-            // Distortion: squared error between dequantized and original
             let delta = candidate_val * q - x;
             let dist = (delta as f32).powi(2) * lambda * lambda_tbl[z];
             candidates[k] = (candidate_val, (k + 1) as u8, dist);
         }
 
-        // Find optimal choice using dynamic programming
-        accumulated_cost[i] = f32::MAX;
-
-        // Try starting a run from each valid previous position
-        // Limit lookback for high-entropy blocks (speed optimization)
+        let mut best_cost = f32::MAX;
+        let mut best_val = 0i16;
+        let mut best_j = 0usize;
+        let mut found = false;
         let j_start = i.saturating_sub(max_lookback);
-        for j in j_start..i {
-            let zz = JPEG_NATURAL_ORDER[j] as usize;
-            // j=0 is always valid (after DC), otherwise need non-zero coef
-            if j != 0 && quantized[zz] == 0 {
-                continue;
-            }
+        let zd_prev = accumulated_zero_dist[i - 1];
 
+        // Same predecessor order as the dense loop: j = 0 (if in range), then
+        // ascending nonzero positions.
+        let mut visit = |j: usize, best_cost: &mut f32| {
             let zero_run = i - 1 - j;
-
-            // Cost of ZRL codes for runs >= 16
             let zrl_cost = if zero_run >= 16 {
-                let (_, zrl_size) = ac_table.get_code(0xF0);
                 if zrl_size == 0 {
-                    continue;
+                    return;
                 }
                 (zero_run / 16) * zrl_size as usize
             } else {
                 0
             };
-
             let run_mod_16 = zero_run & 15;
-
-            // Try each candidate value
+            let zero_run_dist = zd_prev - accumulated_zero_dist[j];
+            let prev_cost = if j == 0 { 0.0 } else { accumulated_cost[j] };
             for k in 0..num_candidates {
                 let (candidate_val, candidate_bits, candidate_dist) = candidates[k];
-
-                // Huffman symbol: (run << 4) | size
                 let symbol = ((run_mod_16 as u8) << 4) | candidate_bits;
                 let (_, code_size) = ac_table.get_code(symbol);
                 if code_size == 0 {
                     continue;
                 }
-
-                // Rate = Huffman code + value bits + ZRL codes
                 let rate = code_size as usize + candidate_bits as usize + zrl_cost;
-
-                // Cost = rate + distortion of this coef + distortion of zeros in run
-                let zero_run_dist = accumulated_zero_dist[i - 1] - accumulated_zero_dist[j];
-                let prev_cost = if j == 0 { 0.0 } else { accumulated_cost[j] };
                 let cost = rate as f32 + candidate_dist + zero_run_dist + prev_cost;
-
-                if cost < accumulated_cost[i] {
-                    quantized[z] = (candidate_val as i16) * sign;
-                    accumulated_cost[i] = cost;
-                    run_start[i] = j;
+                if cost < *best_cost {
+                    *best_cost = cost;
+                    best_val = (candidate_val as i16) * sign;
+                    best_j = j;
+                    found = true;
                 }
             }
+        };
+        if j_start == 0 {
+            visit(0, &mut best_cost);
+        }
+        for &j in &active[..n_active] {
+            let j = j as usize;
+            if j >= j_start {
+                visit(j, &mut best_cost);
+            }
+        }
+        accumulated_cost[i] = best_cost;
+        if found {
+            quantized[z] = best_val;
+            run_start[i] = best_j;
+        } else {
+            // No candidate improved on f32::MAX (only possible with missing
+            // Huffman codes): the original leaves quantized[z] untouched.
+        }
+        if quantized[z] != 0 {
+            active[n_active] = i as u8;
+            n_active += 1;
         }
     }
 
-    // Find optimal ending point (last non-zero coefficient)
     let eob_cost = {
         let (_, eob_size) = ac_table.get_code(0x00);
         eob_size as f32
     };
-
     let mut best_cost = accumulated_zero_dist[DCT_BLOCK_SIZE - 1] + eob_cost;
     let mut last_coeff_idx = 0;
-
-    for i in 1..DCT_BLOCK_SIZE {
-        let z = JPEG_NATURAL_ORDER[i] as usize;
-        if quantized[z] != 0 {
-            // Cost if this is the last non-zero coefficient
-            let tail_zero_dist =
-                accumulated_zero_dist[DCT_BLOCK_SIZE - 1] - accumulated_zero_dist[i];
-            let mut cost = accumulated_cost[i] + tail_zero_dist;
-            if i < DCT_BLOCK_SIZE - 1 {
-                cost += eob_cost;
-            }
-
-            if cost < best_cost {
-                best_cost = cost;
-                last_coeff_idx = i;
-            }
+    for &i in &active[..n_active] {
+        let i = i as usize;
+        let tail_zero_dist = accumulated_zero_dist[DCT_BLOCK_SIZE - 1] - accumulated_zero_dist[i];
+        let mut cost = accumulated_cost[i] + tail_zero_dist;
+        if i < DCT_BLOCK_SIZE - 1 {
+            cost += eob_cost;
+        }
+        if cost < best_cost {
+            best_cost = cost;
+            last_coeff_idx = i;
         }
     }
 
-    // Zero out coefficients after optimal ending and those in runs
     let mut i = DCT_BLOCK_SIZE - 1;
     while i >= 1 {
         while i > last_coeff_idx {
@@ -409,5 +453,295 @@ mod tests {
         assert_eq!(jpeg_nbits(8), 4);
         assert_eq!(jpeg_nbits(255), 8);
         assert_eq!(jpeg_nbits(1023), 10);
+    }
+
+    // ---- Equivalence with the original (pre-optimization) implementation ----
+
+    /// The implementation before the scalar cleanup, kept verbatim as the
+    /// reference: the optimized version must produce identical output.
+    #[allow(clippy::needless_range_loop)]
+    fn reference_quantize(
+        src: &[i32; DCT_BLOCK_SIZE],
+        quantized: &mut [i16; DCT_BLOCK_SIZE],
+        qtable: &[u16; DCT_BLOCK_SIZE],
+        ac_table: &RateTable,
+        config: &TrellisConfig,
+        max_dc_val: i32,
+    ) {
+        // Calculate per-coefficient lambda weights: 1/q^2
+        // Note: C mozjpeg has CSF weights but mode=1 is hardcoded, which always
+        // uses flat weights.
+        let mut lambda_tbl = [0.0f32; DCT_BLOCK_SIZE];
+        for i in 0..DCT_BLOCK_SIZE {
+            let q = qtable[i] as f32;
+            lambda_tbl[i] = 1.0 / (q * q);
+        }
+
+        // Calculate block norm from AC coefficients (for adaptive lambda)
+        let mut norm: f32 = 0.0;
+        for i in 1..DCT_BLOCK_SIZE {
+            let c = src[i] as f32;
+            norm += c * c;
+        }
+        norm /= 63.0;
+
+        // Calculate lambda using mozjpeg's formula
+        // lambda = 2^scale1 * lambda_base / (2^scale2 + norm)
+        // In mode 1, lambda_base = 1.0
+        let lambda = if config.lambda_log_scale2 > 0.0 {
+            let scale1 = 2.0_f32.powf(config.lambda_log_scale1);
+            let scale2 = 2.0_f32.powf(config.lambda_log_scale2);
+            scale1 / (scale2 + norm)
+        } else {
+            2.0_f32.powf(config.lambda_log_scale1 - 12.0)
+        };
+
+        // State for dynamic programming
+        let mut accumulated_zero_dist = [0.0f32; DCT_BLOCK_SIZE];
+        let mut accumulated_cost = [0.0f32; DCT_BLOCK_SIZE];
+        let mut run_start = [0usize; DCT_BLOCK_SIZE];
+
+        // Quantize DC coefficient (simple rounding - DC trellis is optional)
+        {
+            let x = src[0].abs();
+            let sign = if src[0] < 0 { -1i16 } else { 1i16 };
+            let q = 8 * qtable[0] as i32;
+            let qval = ((x + q / 2) / q).min(max_dc_val);
+            quantized[0] = (qval as i16) * sign;
+        }
+
+        // Initialize state
+        accumulated_zero_dist[0] = 0.0;
+        accumulated_cost[0] = 0.0;
+
+        // ===== Speed Optimization: Adaptive Search Limiting =====
+        //
+        // Trellis quantization has O(n²) complexity due to the predecessor search.
+        // For high-entropy blocks (many non-zero coefficients at high quality),
+        // this becomes slow. We detect such blocks and limit the search.
+        //
+        // Only significant for Q80-100 on noisy images; at lower quality most
+        // blocks have few non-zero coefficients anyway.
+        let (max_lookback, max_candidates) = {
+            let mut nonzero_count = 0i32;
+            for i in 1..DCT_BLOCK_SIZE {
+                let z = JPEG_NATURAL_ORDER[i] as usize;
+                let x = src[z].abs();
+                let q = 8 * qtable[z] as i32;
+                if (x + q / 2) / q > 0 {
+                    nonzero_count += 1;
+                }
+            }
+            config.speed_mode.get_limits(nonzero_count)
+        };
+
+        // Process AC coefficients in zigzag order (positions 1 to 63)
+        for i in 1..DCT_BLOCK_SIZE {
+            let z = JPEG_NATURAL_ORDER[i] as usize;
+            let x = src[z].abs();
+            let sign = if src[z] < 0 { -1i16 } else { 1i16 };
+            let q = 8 * qtable[z] as i32;
+
+            // Distortion from zeroing this coefficient
+            let zero_dist = (x as f32).powi(2) * lambda * lambda_tbl[z];
+            accumulated_zero_dist[i] = zero_dist + accumulated_zero_dist[i - 1];
+
+            // Quantized value with rounding
+            let qval = (x + q / 2) / q;
+
+            if qval == 0 {
+                // Coefficient rounds to zero - no choice needed
+                quantized[z] = 0;
+                accumulated_cost[i] = f32::MAX;
+                run_start[i] = i - 1;
+                continue;
+            }
+
+            // Clamp to valid range (10 bits for 8-bit JPEG)
+            let qval = qval.min(1023);
+
+            // Generate candidate quantized values
+            // Candidates are: 1, 3, 7, 15, ..., (2^k - 1), and the rounded value
+            let num_candidates = (jpeg_nbits(qval as i16) as usize).min(max_candidates);
+            let mut candidates = [(0i32, 0u8, 0.0f32); 16]; // (value, bits, distortion)
+
+            for k in 0..num_candidates {
+                let candidate_val = if k < num_candidates - 1 {
+                    (2 << k) - 1 // 1, 3, 7, 15, ...
+                } else {
+                    qval
+                };
+                // Distortion: squared error between dequantized and original
+                let delta = candidate_val * q - x;
+                let dist = (delta as f32).powi(2) * lambda * lambda_tbl[z];
+                candidates[k] = (candidate_val, (k + 1) as u8, dist);
+            }
+
+            // Find optimal choice using dynamic programming
+            accumulated_cost[i] = f32::MAX;
+
+            // Try starting a run from each valid previous position
+            // Limit lookback for high-entropy blocks (speed optimization)
+            let j_start = i.saturating_sub(max_lookback);
+            for j in j_start..i {
+                let zz = JPEG_NATURAL_ORDER[j] as usize;
+                // j=0 is always valid (after DC), otherwise need non-zero coef
+                if j != 0 && quantized[zz] == 0 {
+                    continue;
+                }
+
+                let zero_run = i - 1 - j;
+
+                // Cost of ZRL codes for runs >= 16
+                let zrl_cost = if zero_run >= 16 {
+                    let (_, zrl_size) = ac_table.get_code(0xF0);
+                    if zrl_size == 0 {
+                        continue;
+                    }
+                    (zero_run / 16) * zrl_size as usize
+                } else {
+                    0
+                };
+
+                let run_mod_16 = zero_run & 15;
+
+                // Try each candidate value
+                for k in 0..num_candidates {
+                    let (candidate_val, candidate_bits, candidate_dist) = candidates[k];
+
+                    // Huffman symbol: (run << 4) | size
+                    let symbol = ((run_mod_16 as u8) << 4) | candidate_bits;
+                    let (_, code_size) = ac_table.get_code(symbol);
+                    if code_size == 0 {
+                        continue;
+                    }
+
+                    // Rate = Huffman code + value bits + ZRL codes
+                    let rate = code_size as usize + candidate_bits as usize + zrl_cost;
+
+                    // Cost = rate + distortion of this coef + distortion of zeros in run
+                    let zero_run_dist = accumulated_zero_dist[i - 1] - accumulated_zero_dist[j];
+                    let prev_cost = if j == 0 { 0.0 } else { accumulated_cost[j] };
+                    let cost = rate as f32 + candidate_dist + zero_run_dist + prev_cost;
+
+                    if cost < accumulated_cost[i] {
+                        quantized[z] = (candidate_val as i16) * sign;
+                        accumulated_cost[i] = cost;
+                        run_start[i] = j;
+                    }
+                }
+            }
+        }
+
+        // Find optimal ending point (last non-zero coefficient)
+        let eob_cost = {
+            let (_, eob_size) = ac_table.get_code(0x00);
+            eob_size as f32
+        };
+
+        let mut best_cost = accumulated_zero_dist[DCT_BLOCK_SIZE - 1] + eob_cost;
+        let mut last_coeff_idx = 0;
+
+        for i in 1..DCT_BLOCK_SIZE {
+            let z = JPEG_NATURAL_ORDER[i] as usize;
+            if quantized[z] != 0 {
+                // Cost if this is the last non-zero coefficient
+                let tail_zero_dist =
+                    accumulated_zero_dist[DCT_BLOCK_SIZE - 1] - accumulated_zero_dist[i];
+                let mut cost = accumulated_cost[i] + tail_zero_dist;
+                if i < DCT_BLOCK_SIZE - 1 {
+                    cost += eob_cost;
+                }
+
+                if cost < best_cost {
+                    best_cost = cost;
+                    last_coeff_idx = i;
+                }
+            }
+        }
+
+        // Zero out coefficients after optimal ending and those in runs
+        let mut i = DCT_BLOCK_SIZE - 1;
+        while i >= 1 {
+            while i > last_coeff_idx {
+                let z = JPEG_NATURAL_ORDER[i] as usize;
+                quantized[z] = 0;
+                i -= 1;
+            }
+            if i >= 1 {
+                last_coeff_idx = run_start[i];
+                i -= 1;
+            }
+        }
+    }
+
+    struct XorShift(u64);
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    fn random_block(rng: &mut XorShift) -> [i32; DCT_BLOCK_SIZE] {
+        // Mix of sparsity levels and magnitudes, like real DCT blocks
+        // (scaled by 8, before division), including all-zero AC.
+        let density = rng.below(65);
+        let scale = [16i64, 128, 1024, 8192][rng.below(4) as usize];
+        let mut b = [0i32; DCT_BLOCK_SIZE];
+        for (i, v) in b.iter_mut().enumerate() {
+            if i == 0 || rng.below(64) < density {
+                let mag = rng.below(scale as u64) as i64 / (1 + i as i64 / 8);
+                *v = if rng.below(2) == 0 {
+                    mag as i32
+                } else {
+                    -(mag as i32)
+                };
+            }
+        }
+        b
+    }
+
+    #[test]
+    fn optimized_matches_reference_on_random_blocks() {
+        let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
+        let base = create_qtable();
+        let qtables: Vec<[u16; DCT_BLOCK_SIZE]> = [1u16, 2, 3, 5, 8]
+            .iter()
+            .map(|&d| base.map(|q| (q / d).max(1)))
+            .chain(std::iter::once([1u16; DCT_BLOCK_SIZE]))
+            .collect();
+        let mut configs = vec![
+            TrellisConfig::default(),
+            TrellisConfig::default().speed_mode(TrellisSpeedMode::Thorough),
+            TrellisConfig::default().lambda_scales(14.0, 0.0),
+            TrellisConfig::default().lambda_scales(13.0, 15.5),
+        ];
+        for level in [0u8, 3, 7, 10] {
+            configs.push(TrellisConfig::default().speed_mode(TrellisSpeedMode::Level(level)));
+        }
+        let tables = [
+            RateTable::standard_luma_ac(),
+            RateTable::standard_chroma_ac(),
+        ];
+        for round in 0..20_000 {
+            // Change tables/configs between calls to exercise cache invalidation.
+            let qt = &qtables[rng.below(qtables.len() as u64) as usize];
+            let cfg = &configs[rng.below(configs.len() as u64) as usize];
+            let rt = &tables[rng.below(2) as usize];
+            let src = random_block(&mut rng);
+            let max_dc = if round % 7 == 0 { 16383 } else { 1023 };
+            // Same (stale) starting contents for both outputs.
+            let garbage: [i16; DCT_BLOCK_SIZE] = core::array::from_fn(|_| rng.below(5) as i16 - 2);
+            let (mut a, mut b) = (garbage, garbage);
+            trellis_quantize_block_with_max_dc(&src, &mut a, qt, rt, cfg, max_dc);
+            reference_quantize(&src, &mut b, qt, rt, cfg, max_dc);
+            assert_eq!(a, b, "round {round}: block {src:?}");
+        }
     }
 }
