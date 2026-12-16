@@ -8,6 +8,7 @@ All notable changes to zenjpeg are documented here. Earlier history
 ## [Unreleased]
 
 - Added `YCbCrPlanarEncoder::push_subsampled_view` for strided f32 `zenpixels::PlanarView` input. It borrows the planes directly and preserves chroma alignment across row batches. All planar methods expect centered Y, Cb and Cr samples.
+- Sped up wasm32 (SIMD128) encodes: the adaptive-quantization fuzzy erosion no longer compiles `f32::min/max` to slow instruction sequences, and zenyuv's RGB to YCbCr kernels use vector loads and stores instead of per-pixel scalar code: ~1.5x faster encodes without trellis and ~1.2x faster default encodes in Chromium (V8), byte-identical output.
 - Sped up the single-pass AC trellis (Mozjpeg presets, explicit `.trellis(...)`, streaming encodes with trellis, and Hybrid presets above the 128 MiB RDO raw-DCT cap, e.g. 24 MP 4:4:4) with exact SIMD: up to ~2x faster encodes, byte-identical output.
 
 ## [0.9.1] - 2026-12-15
