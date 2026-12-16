@@ -2820,6 +2820,16 @@ mod tests {
         ChromaSubsampling, OptimizationPreset, PixelLayout, ProgressiveScanMode, XybSubsampling,
     };
 
+    /// AC table with codes only for runs 0..=3 and sizes 1..=4 and no ZRL:
+    /// many transitions have no code.
+    fn sparse_ac_table() -> RateTable {
+        let mut values = vec![0x00u8];
+        values.extend((0..4u8).flat_map(|run| (1..=4u8).map(move |size| (run << 4) | size)));
+        let mut bits = [0u8; 16];
+        bits[4] = values.len() as u8;
+        RateTable::from_bits_values(&bits, &values)
+    }
+
     /// FNV-1a hash of every output of `band_al0_matches_scalar_dp`, recorded
     /// from the scalar `trellis_band_al0` before it was vectorized. Change it
     /// only for an intended change of the trellis' decisions.
@@ -2838,13 +2848,7 @@ mod tests {
             state ^= state << 17;
             state % n
         };
-        let sparse = {
-            let mut values = vec![0x00u8];
-            values.extend((0..4u8).flat_map(|run| (1..=4u8).map(move |size| (run << 4) | size)));
-            let mut bits = [0u8; 16];
-            bits[4] = values.len() as u8;
-            RateTable::from_bits_values(&bits, &values)
-        };
+        let sparse = sparse_ac_table();
         let luts = [
             RateTable::standard_luma_ac(),
             RateTable::standard_chroma_ac(),
@@ -2922,6 +2926,82 @@ mod tests {
             }
         }
         assert_eq!(hash, BAND_AL0_OUTPUT_HASH);
+    }
+
+    /// FNV-1a hash of every output of `progressive_plane_outputs_unchanged`.
+    /// Change it only for an intended change of the trellis' decisions.
+    const PROGRESSIVE_PLANE_HASH: u64 = 0x06a0_c3c3_880b_2eed;
+
+    /// Random blocks through the progressive plane trellis (al = 0 band, SA
+    /// first pass and refinement scans) for two scan scripts, with the
+    /// standard luma table and one without ZRL and with missing codes.
+    #[test]
+    fn progressive_plane_outputs_unchanged() {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut rng = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let raw: Vec<[i16; DCT_BLOCK_SIZE]> = (0..600)
+            .map(|_| {
+                let (density, scale) = (rng(65), [64, 512, 4096][rng(3) as usize]);
+                core::array::from_fn(|i| {
+                    if i == 0 || rng(64) < density {
+                        (rng(scale) as i16 - (scale / 2) as i16) / (1 + i as i16 / 8)
+                    } else {
+                        0
+                    }
+                })
+            })
+            .collect();
+        let qtable: [u16; DCT_BLOCK_SIZE] = core::array::from_fn(|i| 2 + (i as u16 * 3) % 40);
+        let lambda_tbl = build_lambda_tbl(&qtable, 0.0);
+        let sparse = sparse_ac_table();
+        let scan = |ss, se, al, table: &RateTable| ProgScanRate {
+            ss,
+            se,
+            al,
+            table: table.clone(),
+            eob_allzero: 2.0,
+            eob_trailing: 3.0,
+        };
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for table in [RateTable::standard_luma_ac(), sparse] {
+            let models = [
+                ComponentProgModel {
+                    first_scans: vec![scan(1, 2, 0, &table), scan(3, 63, 2, &table)],
+                    refine_scans: vec![scan(3, 63, 1, &table), scan(3, 63, 0, &table)],
+                },
+                ComponentProgModel {
+                    first_scans: vec![scan(1, 5, 1, &table), scan(6, 63, 1, &table)],
+                    refine_scans: vec![scan(1, 63, 0, &table)],
+                },
+            ];
+            for model in &models {
+                for speed in [TrellisSpeedMode::Adaptive, TrellisSpeedMode::Level(3)] {
+                    let config = TrellisConfig::default().speed_mode(speed);
+                    let mut out = vec![[0i16; DCT_BLOCK_SIZE]; raw.len()];
+                    quantize_plane_progressive_trellis(
+                        &raw,
+                        &mut out,
+                        &qtable,
+                        &lambda_tbl,
+                        model,
+                        &config,
+                        LambdaBaseMode::MozjpegNorm,
+                        None,
+                        1023,
+                        false,
+                    );
+                    for byte in out.iter().flatten().flat_map(|v| v.to_le_bytes()) {
+                        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+                    }
+                }
+            }
+        }
+        assert_eq!(hash, PROGRESSIVE_PLANE_HASH);
     }
 
     fn make_patterned_rgb(w: usize, h: usize) -> Vec<u8> {
