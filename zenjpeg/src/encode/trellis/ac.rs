@@ -123,6 +123,18 @@ impl AcRateLut {
             eob: eob_size as f32,
         }
     }
+
+    /// [`Self::new`] with `extra` bits added to every coefficient rate (not
+    /// EOB), e.g. the `al` refinement bits a successive-approximation first
+    /// pass costs later.
+    pub(crate) fn with_extra_bits(ac_table: &RateTable, extra: u8) -> Self {
+        let mut lut = Self::new(ac_table);
+        lut.rev
+            .iter_mut()
+            .flatten()
+            .for_each(|r| *r += f32::from(extra));
+        lut
+    }
 }
 
 /// [`trellis_quantize_block_with_max_dc`] with the rate lookup prebuilt

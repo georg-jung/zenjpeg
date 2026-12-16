@@ -2342,11 +2342,15 @@ fn quantize_plane_progressive_trellis(
         }
     }
     let has_sa = model.first_scans.iter().any(|s| s.al > 0) || !model.refine_scans.is_empty();
-    let luts: Vec<Option<AcRateLut>> = model
+    // Rate lookups, built once per plane: first-pass rates include the `al`
+    // refinement bits each coded coefficient sends later.
+    let luts: Vec<AcRateLut> = model
         .first_scans
         .iter()
-        .map(|s| (s.al == 0).then(|| AcRateLut::new(&s.table)))
+        .map(|s| AcRateLut::with_extra_bits(&s.table, s.al))
         .collect();
+    let refine_rates: Vec<[f32; DCT_BLOCK_SIZE]> =
+        model.refine_scans.iter().map(refine_rate_table).collect();
     let lambda_params = BlockLambdaParams::new(config, base_mode);
 
     let quant_one =
@@ -2403,7 +2407,7 @@ fn quantize_plane_progressive_trellis(
 
             // Stage 1: All first-pass scans (disjoint bands covering 1..=63)
             for (first, lut) in model.first_scans.iter().zip(&luts) {
-                if let Some(lut) = lut {
+                if first.al == 0 {
                     trellis_band_al0(
                         &src,
                         &mut natural,
@@ -2418,15 +2422,15 @@ fn quantize_plane_progressive_trellis(
                         first.eob_trailing,
                     );
                 } else if let Some(ref p) = prep {
-                    trellis_band_sa_first(p, &mut natural, first, config.speed_mode);
+                    trellis_band_sa_first(p, &mut natural, first, lut, config.speed_mode);
                 }
             }
 
             // Stage 2: All refinement scans (descending al, operating directly on each
             // refinement scan's exact [ss..=se] range)
             if let Some(ref p) = prep {
-                for ref_scan in &model.refine_scans {
-                    trellis_band_sa_refine(p, &mut natural, ref_scan);
+                for (ref_scan, rates) in model.refine_scans.iter().zip(&refine_rates) {
+                    trellis_band_sa_refine(p, &mut natural, ref_scan, rates);
                 }
             }
 
@@ -2456,6 +2460,7 @@ fn trellis_band_sa_first(
     p: &SaBlockPrep,
     quantized: &mut [i16; DCT_BLOCK_SIZE],
     hi_first: &ProgScanRate,
+    lut: &AcRateLut,
     speed_mode: TrellisSpeedMode,
 ) {
     let ss = hi_first.ss as usize;
@@ -2463,7 +2468,6 @@ fn trellis_band_sa_first(
     let al_init = hi_first.al;
     let shift_init = al_init as u32;
     let mask_lo = (1i32 << shift_init) - 1;
-    let refbits_init = al_init as f32;
 
     let mut nz_init = 0i32;
     let mut last_nz = 0usize;
@@ -2493,7 +2497,6 @@ fn trellis_band_sa_first(
     eff_prev[anchor] = 0.0;
     active_prev[0] = anchor;
     let mut n_active = 1usize;
-    let zrl_len = hi_first.table.get_code_length(0xF0);
 
     for i in ss..=last_nz {
         let prev_skip = acc_skip[i - 1];
@@ -2508,7 +2511,7 @@ fn trellis_band_sa_first(
         }
 
         let num_c = (jpeg_nbits(q_hi_max as i16) as usize).min(max_candidates);
-        let mut cands = [(0i32, 0u8, 0.0f32); 16];
+        let mut cands = [(0i32, 0.0f32); 10];
         for k in 0..num_c {
             let q_hi = if k < num_c - 1 {
                 (2 << k) - 1
@@ -2520,7 +2523,7 @@ fn trellis_band_sa_first(
             let full_val = (base_full + ideal_lo).min(1023);
             let delta = full_val * p.qs[i] - p.x_abs[i];
             let dist = (delta as f32).powi(2) * p.ws[i];
-            cands[k] = (full_val, (k + 1) as u8, dist);
+            cands[k] = (full_val, dist);
         }
 
         let mut best_cost = f32::MAX;
@@ -2532,26 +2535,12 @@ fn trellis_band_sa_first(
                 break;
             }
             let zero_run = i - 1 - j;
-            let zrl_cost = if zero_run >= 16 {
-                if zrl_len == 0 {
-                    continue;
-                }
-                (zero_run / 16) * zrl_len as usize
-            } else {
-                0
-            };
-            let run_mod_16 = zero_run & 15;
             let base_j = prev_skip + eff_prev[j];
 
             for k in 0..num_c {
-                let (full_val, cbits, cdist) = cands[k];
-                let sym = ((run_mod_16 as u8) << 4) | cbits;
-                let clen = hi_first.table.get_code_length(sym);
-                if clen == 0 {
-                    continue;
-                }
-                let rate = (clen as usize + cbits as usize + zrl_cost) as f32 + refbits_init;
-                let cost = rate + cdist + base_j;
+                let (full_val, cdist) = cands[k];
+                // +inf where a code or ZRL is missing: never wins.
+                let cost = lut.rev[k][63 - zero_run] + cdist + base_j;
                 if cost < best_cost {
                     best_cost = cost;
                     best_q = (full_val as i16) * p.signs[i];
@@ -2602,27 +2591,42 @@ fn trellis_band_sa_first(
     }
 }
 
+/// Rate of a newly significant coefficient in a refinement scan, by the
+/// length of the zero run before it: Huffman code, ZRLs, sign bit and the
+/// `al` lower refinement bits it sends later; +inf where a code is missing.
+fn refine_rate_table(scan: &ProgScanRate) -> [f32; DCT_BLOCK_SIZE] {
+    let zrl_len = scan.table.get_code_length(0xF0) as usize;
+    core::array::from_fn(|zero_run| {
+        let clen = scan.table.get_code_length(((zero_run as u8 & 15) << 4) | 1) as usize;
+        if clen == 0 || (zero_run >= 16 && zrl_len == 0) {
+            return f32::INFINITY;
+        }
+        (clen + 1 + scan.al as usize + (zero_run / 16) * zrl_len) as f32
+    })
+}
+
 /// Refinement-pass SA Viterbi DP for `[ref_scan.ss..=ref_scan.se]` at `ref_scan.al`.
 #[allow(clippy::needless_range_loop)]
 fn trellis_band_sa_refine(
     p: &SaBlockPrep,
     quantized: &mut [i16; DCT_BLOCK_SIZE],
     ref_scan: &ProgScanRate,
+    rates: &[f32; DCT_BLOCK_SIZE],
 ) {
     let ss = ref_scan.ss as usize;
     let se = ref_scan.se as usize;
     let al = ref_scan.al;
     let lo_val = 1i32 << al;
     let hi_val = (2i32 << al) - 1;
-    let extra_bits = 1usize + (al as usize); // 1 sign bit + `al` subsequent lower refbits
 
-    let mut rem = [0usize; DCT_BLOCK_SIZE];
+    // Band positions still zero after the earlier scans, in order.
+    let mut rem = [0u8; DCT_BLOCK_SIZE];
     let mut n_rem = 0usize;
     let mut last_nz_idx = 0usize;
     for i in ss..=se {
         let z = JPEG_NATURAL_ORDER[i] as usize;
         if quantized[z] == 0 {
-            rem[n_rem] = i;
+            rem[n_rem] = i as u8;
             n_rem += 1;
             if p.qvals[i] >= lo_val {
                 last_nz_idx = n_rem;
@@ -2634,29 +2638,18 @@ fn trellis_band_sa_refine(
     }
 
     let mut acc_skip = [0.0f32; DCT_BLOCK_SIZE + 1];
-    let mut acc_cost = [f32::MAX; DCT_BLOCK_SIZE + 1];
-    let mut eff_prev = [0.0f32; DCT_BLOCK_SIZE + 1];
-    let mut prev_p = [0usize; DCT_BLOCK_SIZE + 1];
-    let mut chosen = [0i16; DCT_BLOCK_SIZE + 1];
-    let mut active_prev = [0usize; DCT_BLOCK_SIZE + 1];
-    acc_skip[0] = 0.0;
-    acc_cost[0] = 0.0;
-    eff_prev[0] = 0.0;
-    active_prev[0] = 0;
+    // Predecessors in ascending order: the start (idx 0) and every coded
+    // coefficient, with its idx, cost, cost minus skip sum, the predecessor
+    // it extends, and its value.
+    let mut act_idx = [0u8; DCT_BLOCK_SIZE + 1];
+    let mut act_cost = [0.0f32; DCT_BLOCK_SIZE + 1];
+    let mut act_eff = [0.0f32; DCT_BLOCK_SIZE + 1];
+    let mut act_prev = [0u8; DCT_BLOCK_SIZE + 1];
+    let mut act_val = [0i16; DCT_BLOCK_SIZE + 1];
     let mut n_active = 1usize;
 
-    let zrl_len = ref_scan.table.get_code_length(0xF0);
-    let zrl_f = zrl_len as f32;
-    let mut sym_rate = [f32::INFINITY; 16];
-    for r in 0..16u8 {
-        let clen = ref_scan.table.get_code_length((r << 4) | 1);
-        if clen > 0 {
-            sym_rate[r as usize] = (clen as usize + extra_bits) as f32;
-        }
-    }
-
     for idx in 1..=last_nz_idx {
-        let i = rem[idx - 1];
+        let i = rem[idx - 1] as usize;
         let prev_skip = acc_skip[idx - 1];
         let skip_i = if al == 0 {
             p.d0[i]
@@ -2665,7 +2658,6 @@ fn trellis_band_sa_refine(
         };
         acc_skip[idx] = prev_skip + skip_i;
         if p.qvals[i] < lo_val {
-            chosen[idx] = 0;
             continue;
         }
         let cand_abs = if al == 0 {
@@ -2674,66 +2666,49 @@ fn trellis_band_sa_refine(
             p.qvals[i].clamp(lo_val, hi_val)
         };
         let cdist = ((cand_abs * p.qs[i] - p.x_abs[i]) as f32).powi(2) * p.ws[i];
-        let val = (cand_abs as i16) * p.signs[i];
         let base_idx = cdist + prev_skip;
 
         let mut best_cost = f32::MAX;
-        let mut best_prev = 0usize;
-        for &q_prev in &active_prev[..n_active] {
-            let zero_run = idx - 1 - q_prev;
-            let rate = if zero_run < 16 {
-                let sr = sym_rate[zero_run];
-                if sr == f32::INFINITY {
-                    continue;
-                }
-                sr
-            } else {
-                if zrl_len == 0 {
-                    continue;
-                }
-                let sr = sym_rate[zero_run & 15];
-                if sr == f32::INFINITY {
-                    continue;
-                }
-                sr + ((zero_run / 16) as f32) * zrl_f
-            };
-            let cost = rate + eff_prev[q_prev];
+        let mut best_a = 0usize;
+        for a in 0..n_active {
+            // +inf where a code or ZRL is missing: never wins.
+            let cost = rates[idx - 1 - act_idx[a] as usize] + act_eff[a];
             if cost < best_cost {
                 best_cost = cost;
-                best_prev = q_prev;
+                best_a = a;
             }
         }
         if best_cost < f32::MAX {
             let total = best_cost + base_idx;
-            acc_cost[idx] = total;
-            prev_p[idx] = best_prev;
-            chosen[idx] = val;
-            eff_prev[idx] = total - acc_skip[idx];
-            active_prev[n_active] = idx;
+            act_idx[n_active] = idx as u8;
+            act_cost[n_active] = total;
+            act_eff[n_active] = total - acc_skip[idx];
+            act_prev[n_active] = best_a as u8;
+            act_val[n_active] = (cand_abs as i16) * p.signs[i];
             n_active += 1;
         }
     }
 
     let mut best_cost = acc_skip[last_nz_idx] + ref_scan.eob_allzero;
-    let mut last_p = 0usize;
-    for &idx in &active_prev[1..n_active] {
+    let mut last_a = 0usize;
+    for a in 1..n_active {
+        let idx = act_idx[a] as usize;
         let tail_skip = acc_skip[last_nz_idx] - acc_skip[idx];
-        let mut cost = acc_cost[idx] + tail_skip;
+        let mut cost = act_cost[a] + tail_skip;
         if idx < n_rem {
             cost += ref_scan.eob_trailing;
         }
         if cost < best_cost {
             best_cost = cost;
-            last_p = idx;
+            last_a = a;
         }
     }
 
-    let mut idx = last_p;
-    while idx > 0 {
-        let i = rem[idx - 1];
-        let z = JPEG_NATURAL_ORDER[i] as usize;
-        quantized[z] = chosen[idx];
-        idx = prev_p[idx];
+    let mut a = last_a;
+    while a > 0 {
+        let i = rem[act_idx[a] as usize - 1] as usize;
+        quantized[JPEG_NATURAL_ORDER[i] as usize] = act_val[a];
+        a = act_prev[a] as usize;
     }
 }
 
