@@ -16,6 +16,14 @@ or by hand:
     python3 scripts/colorspace_mutation_reach.py ../zenjpeg-mutant OUT_DIR list
     python3 scripts/colorspace_mutation_reach.py ../zenjpeg-mutant OUT_DIR [START [END]]
 
+`MUTATION_SET=float-icc` swaps in the float and ICC sites (FLOAT_ICC_PATTERNS)
+and runs FLOAT_ICC_TESTS instead, on the dev profile with the CI feature set:
+
+    MUTATION_SET=float-icc just colorspace-mutation-reach
+
+`MUTATION_TESTS` (space-separated test target names, `--lib` for unit tests)
+replaces FLOAT_ICC_TESTS, e.g. to check what one new test file catches.
+
 Never point it at a working checkout: it edits files (and restores them).
 `MUTATION_CMD_PREFIX` (split like a shell word list, not run through a shell)
 is prepended to the cargo command, e.g. a resource limiter; `CARGO_TARGET_DIR`
@@ -59,6 +67,22 @@ pub(crate) fn rgb_to_ycbcr_normalized_mutated(r: u8, g: u8, b: u8) -> (f32, f32,
     let (y, cb, cr) = rgb_to_ycbcr_normalized(r, g, b);
     (y + 0.25, cb, cr)
 }
+pub(crate) fn xyb_planes_to_srgb_u8_mutated(c0: &[f32], c1: &[f32], c2: &[f32], out: &mut [u8]) {
+    crate::color::xyb::xyb_planes_to_srgb_u8_simd(c0, c1, c2, out);
+    if let Some(b) = out.first_mut() { *b ^= 0x40; }
+}
+pub(crate) fn ycbcr_planes_f32_to_rgb_u8_mutated(c0: &[f32], c1: &[f32], c2: &[f32], out: &mut [u8]) {
+    crate::color::ycbcr::ycbcr_planes_f32_to_rgb_u8(c0, c1, c2, out);
+    if let Some(b) = out.first_mut() { *b ^= 0x40; }
+}
+pub(crate) fn xyb_planes_to_srgb_f32_mutated(c0: &[f32], c1: &[f32], c2: &[f32], out: &mut [f32]) {
+    crate::color::xyb::xyb_planes_to_srgb_f32_simd(c0, c1, c2, out);
+    if let Some(v) = out.first_mut() { *v += 0.25; }
+}
+pub(crate) fn ycbcr_planes_f32_to_rgb_f32_mutated(c0: &[f32], c1: &[f32], c2: &[f32], out: &mut [f32]) {
+    crate::color::ycbcr::ycbcr_planes_f32_to_rgb_f32(c0, c1, c2, out);
+    if let Some(v) = out.first_mut() { *v += 0.25; }
+}
 '''
 
 # (file under zenjpeg/src, pattern, replacement, label). Every occurrence of
@@ -76,8 +100,8 @@ PATTERNS = [
     ('decode/scanline.rs', ' rgb8_row(', ' crate::color::planes::rgb8_row_mutated(', 'rgb8_row'),
     ('decode/scanline.rs', ' gray8_row(', ' crate::color::planes::gray8_row_mutated(', 'gray8_row'),
     ('decode/parser/output.rs', 'relayout_u8(', 'crate::color::planes::relayout_u8_mutated(', 'relayout_u8'),
-    ('decode/parser/output.rs', 'rgb_u8_swap_rb_inplace(&mut buf[..have]);',
-     'rgb_u8_swap_rb_inplace(&mut buf[..have]); buf[0] ^= 0x40;', 'in-place RGB->BGR'),
+    ('decode/parser/output.rs', 'rgb_u8_swap_rb_inplace(chunk);',
+     'rgb_u8_swap_rb_inplace(chunk); chunk[0] ^= 0x40;', 'in-place RGB->BGR'),
     ('decode/parser/output.rs', 'let q = |v: f32| (v + 128.0).round()',
      'let q = |v: f32| (v + 129.0).round()', 'f32 path u8 RGB arm'),
     ('decode/parser/output.rs', '(r + 128.0) / 255.0,', '(r + 129.0) / 255.0,', 'f32 path f32 RGB arm'),
@@ -93,36 +117,108 @@ PATTERNS = [
      'put(px, ((v as f32 + 64.0) / 255.0, 0.0, 0.0));', 'ycbcr_f32 gray arm'),
     ('decode/scanline.rs', '*o = v as f32 / 255.0;', '*o = (v as f32 + 64.0) / 255.0;', 'gray_f32 gray/Y arm'),
     # The per-component path (f32 planes): u8 and f32 output by model.
-    ('decode/parser/output.rs', 'crate::color::xyb::xyb_planes_to_srgb_u8_simd(c0, c1, c2, &mut rgb),',
-     '{ crate::color::xyb::xyb_planes_to_srgb_u8_simd(c0, c1, c2, &mut rgb); rgb[0] ^= 0x40; }',
+    ('decode/parser/output.rs', 'crate::color::xyb::xyb_planes_to_srgb_u8_simd(',
+     'crate::color::planes::xyb_planes_to_srgb_u8_mutated(',
      'per-component u8 XYB arm'),
-    ('decode/parser/output.rs', 'ycbcr_planes_f32_to_rgb_u8(c0, c1, c2, &mut rgb),',
-     '{ ycbcr_planes_f32_to_rgb_u8(c0, c1, c2, &mut rgb); rgb[0] ^= 0x40; }',
+    ('decode/parser/output.rs', 'ycbcr_planes_f32_to_rgb_u8(',
+     'crate::color::planes::ycbcr_planes_f32_to_rgb_u8_mutated(',
      'per-component u8 YCbCr arm'),
-    ('decode/parser/output.rs', 'gray_f32_to_gray_u8(&planes_f32[0], &mut output);',
-     'gray_f32_to_gray_u8(&planes_f32[0], &mut output); output[0] ^= 0x40;', 'per-component u8 gray arm'),
-    ('decode/parser/output.rs', 'gray_f32_to_rgb_u8(&planes_f32[0], &mut rgb);',
-     'gray_f32_to_rgb_u8(&planes_f32[0], &mut rgb); rgb[0] ^= 0x40;', 'per-component u8 gray->RGB arm'),
-    ('decode/parser/output.rs', '&planes_f32[3],', '&planes_f32[2],', 'per-component CMYK/YCCK arm (K <- plane 2)'),
-    ('decode/parser/output.rs', 'crate::color::xyb::xyb_planes_to_srgb_f32_simd(c0, c1, c2, &mut rgb)',
-     'crate::color::xyb::xyb_planes_to_srgb_f32_simd(c0, c1, c2, &mut rgb); rgb[0] += 0.25;',
+    ('decode/parser/output.rs', 'gray_f32_to_gray_u8(&planes_f32[0][off..end], &mut output[off..end]);',
+     'gray_f32_to_gray_u8(&planes_f32[0][off..end], &mut output[off..end]); output[off] ^= 0x40;',
+     'per-component u8 gray arm'),
+    ('decode/parser/output.rs', 'gray_f32_to_rgb_u8(&planes_f32[0][off..end], &mut rgb[off * 3..end * 3]);',
+     'gray_f32_to_rgb_u8(&planes_f32[0][off..end], &mut rgb[off * 3..end * 3]); rgb[off * 3] ^= 0x40;',
+     'per-component u8 gray->RGB arm'),
+    ('decode/parser/output.rs', '&planes_f32[3][off..end],', '&planes_f32[2][off..end],',
+     'per-component CMYK/YCCK arm (K <- plane 2)'),
+    ('decode/parser/output.rs', 'crate::color::xyb::xyb_planes_to_srgb_f32_simd(',
+     'crate::color::planes::xyb_planes_to_srgb_f32_mutated(',
      'per-component f32 XYB arm'),
-    ('decode/parser/output.rs', 'ycbcr_planes_f32_to_rgb_f32(c0, c1, c2, &mut rgb),',
-     '{ ycbcr_planes_f32_to_rgb_f32(c0, c1, c2, &mut rgb); rgb[0] += 0.25; }',
+    ('decode/parser/output.rs', 'ycbcr_planes_f32_to_rgb_f32(',
+     'crate::color::planes::ycbcr_planes_f32_to_rgb_f32_mutated(',
      'per-component f32 YCbCr arm'),
-    ('decode/parser/output.rs', 'gray_f32_to_gray_f32(&planes_f32[0], &mut output);',
-     'gray_f32_to_gray_f32(&planes_f32[0], &mut output); output[0] += 0.25;', 'per-component f32 gray arm'),
-    ('decode/parser/output.rs', 'gray_f32_to_rgb_f32(&planes_f32[0], &mut rgb);',
-     'gray_f32_to_rgb_f32(&planes_f32[0], &mut rgb); rgb[0] += 0.25;', 'per-component f32 gray->RGB arm'),
+    ('decode/parser/output.rs', 'gray_f32_to_gray_f32(&planes_f32[0][off..end], &mut output[off..end]);',
+     'gray_f32_to_gray_f32(&planes_f32[0][off..end], &mut output[off..end]); output[off] += 0.25;',
+     'per-component f32 gray arm'),
+    ('decode/parser/output.rs', 'gray_f32_to_rgb_f32(&planes_f32[0][off..end], &mut rgb[off * 3..end * 3]);',
+     'gray_f32_to_rgb_f32(&planes_f32[0][off..end], &mut rgb[off * 3..end * 3]); rgb[off * 3] += 0.25;',
+     'per-component f32 gray->RGB arm'),
     # `decode_to_ycbcr_f32` of an RGB frame.
     ('decode/parser/output.rs', '(*y, *cb, *cr) = (yy - 128.0, cbb, crr);',
      '(*y, *cb, *cr) = (yy - 127.75, cbb, crr);', 'decode_to_ycbcr_f32 RGB conversion'),
 ]
 
 
-def sites(src):
+# Float and ICC sites, for refactoring those paths: each wrong result must fail
+# a test somewhere in FLOAT_ICC_TESTS (a site no test fails is a gap).
+FLOAT_ICC_PATTERNS = [
+    # Decode: float targets, reconstruction and delivery.
+    ('decode/mod.rs', 'crate::color::icc::srgb_to_linear_inplace(&mut pixels);',
+     'crate::color::icc::srgb_to_linear_inplace(&mut pixels); pixels[0] += 0.25;', 'one-shot linear transfer'),
+    ('decode/parser/output.rs', 'dequantize_block_with_bias(natural_coeffs, quant, biases)',
+     'dequantize_block(natural_coeffs, quant)', 'Precise f32 drops its bias'),
+    ('decode/config.rs', 'matches!(self, Self::SrgbF32 | Self::LinearF32)', 'false', 'f32 targets clamp the IDCT'),
+    ('decode/scanline.rs', '.copy_from_slice(&[r, g, b, 1.0][..channels]);',
+     '.copy_from_slice(&[r, g, b, 0.5][..channels]);', 'scanline RGBA f32 alpha'),
+    ('decode/scanline/float.rs', '*dst = [rgb[0], rgb[1], rgb[2], 1.0];',
+     '*dst = [rgb[0], rgb[1], rgb[2], 0.5];', 'float-row RGBA alpha'),
+    ('codec/decode.rs', 'cfg = cfg.output_target(OutputTarget::LinearF32);',
+     'cfg = cfg.output_target(OutputTarget::SrgbF32);', 'zencodec one-shot float transfer'),
+    ('codec/decode.rs', 'cfg.output_target(crate::decode::OutputTarget::LinearF32)',
+     'cfg.output_target(crate::decode::OutputTarget::SrgbF32)', 'zencodec row float transfer'),
+    ('codec/decode.rs', 'samples[x * 4 + 3] = 1.0;', 'samples[x * 4 + 3] = 0.5;', 'zencodec one-shot RGBA alpha'),
+    ('codec/decode.rs', 'reader.read_rows_gray_linear_f32(f_out)?', 'reader.read_rows_gray_f32(f_out)?',
+     'zencodec push gray float transfer'),
+    ('codec/streaming.rs', 'reader.read_rows_gray_linear_f32(f_out)?', 'reader.read_rows_gray_f32(f_out)?',
+     'zencodec pull gray float transfer'),
+    # Encode: linear u16 / f32 input.
+    ('encode/linear_lut.rs', 'linear_to_srgb(x) * 255.0', 'linear_to_srgb(x) * 254.0', 'encode scalar linear f32'),
+    ('encode/linear_lut.rs', 'mt_f32x8::from_array_t(token, srgb_arr) * mt_f32x8::splat_t(token, 255.0)',
+     'mt_f32x8::from_array_t(token, srgb_arr) * mt_f32x8::splat_t(token, 254.0)', 'encode x8 linear f32'),
+    ('encode/linear_lut.rs', 'let linear = value as f32 / 65535.0;', 'let linear = value as f32 / 65000.0;',
+     'encode scalar linear u16'),
+    ('encode/linear_lut.rs', 'v * mt_f32x8::splat_t(token, 1.0 / 65535.0)', 'v * mt_f32x8::splat_t(token, 1.0 / 65000.0)',
+     'encode x8 linear u16'),
+    ('encode/linear_lut.rs', 'let y = YCBCR_R_TO_Y.mul_add(r, YCBCR_G_TO_Y.mul_add(g, YCBCR_B_TO_Y * b));',
+     'let y = 4.0 + YCBCR_R_TO_Y.mul_add(r, YCBCR_G_TO_Y.mul_add(g, YCBCR_B_TO_Y * b));', 'encode scalar linear luma'),
+    ('encode/linear_lut.rs', 'if x > 0.0 { x.min(1.0) } else { 0.0 }',
+     'if x > 0.0 { if x > 1.0 { x / (1.0 + x) } else { x } } else { 0.0 }', 'encode scalar above-white handling'),
+    # ICC: chunk assembly, writing and carrier checks.
+    ('container/chunks.rs', 'for data in by_seq[1..=usize::from(count)].iter().flatten() {',
+     'for data in by_seq[1..=usize::from(count)].iter().rev().flatten() {', 'ICC chunk order'),
+    ('container/chunks.rs', 'return Err(Error::IccDuplicateChunk { sequence: chunk.0 });', '{}',
+     'ICC duplicate chunk accepted'),
+    ('container/chunks.rs', 'return icc_profile(core::iter::once((1, 1, first.2)), limit);', 'return Ok(None);',
+     'legacy ICC chunk 0 of 1'),
+    ('encode/serialize.rs', 'output.push((chunk_num + 1) as u8);', 'output.push(chunk_num as u8);',
+     'ICC written chunk numbering'),
+    ('codec/encode.rs', 'if IccColorSpace::from_icc(icc) != Some(expected) {', 'if false {',
+     'encode carrier channel check'),
+]
+FLOAT_ICC_FEATURES = ('parallel,ultrahdr,zencodec,controlled-decode,inventory,__test-utils,'
+                      '__boundary-rd,__expert')
+# Fast, focused targets first: cargo stops at the first failing binary.
+FLOAT_ICC_TESTS = [
+    'float_icc_paths', '--lib', 'decode_into_parity', 'decode_path_dispatch_parity', 'metadata_limits', 'row_planning',
+    'profiled_encode', 'source_color_binding', 'encode_carrier_policy', 'pixel_interchange', 'controlled_decode',
+    'native_precision', 'zencodec_native_depth', 'grayscale_from_colour', 'strip_padding_hashes',
+    'encode_jfif_colour_mode', 'checked_metadata', 'libjpeg_idct_all_paths_parity', 'colorspace_oracles',
+    'colorspace_tiers', 'fuzz_regression', 'decode_cancellation', 'strip_padding', 'native_hardening',
+    'colorspace_paths', 'bundled']
+
+
+def test_command(name):
+    if name == 'float-icc':
+        tests = os.environ.get('MUTATION_TESTS', '').split() or FLOAT_ICC_TESTS
+        targets = [a for t in tests for a in (['--lib'] if t == '--lib' else ['--test', t])]
+        return ['cargo', 'test', '-p', 'zenjpeg', '--features', FLOAT_ICC_FEATURES] + targets
+    return ['cargo', 'test', '--release', '-p', 'zenjpeg', '--features', 'parallel',
+            '--test', 'colorspace_paths', '--', '--test-threads', '4']
+
+
+def sites(src, patterns):
     out = []
-    for rel, pat, rep, label in PATTERNS:
+    for rel, pat, rep, label in patterns:
         lines = open(os.path.join(src, rel)).read().split('\n')
         end = next((k for k, l in enumerate(lines) if l.startswith('mod tests')), len(lines))
         for k, l in enumerate(lines[:end]):
@@ -146,7 +242,10 @@ def main():
         sys.exit(f'{tree} has .jj/.git: run on a copy of the tree, not a checkout')
     src = os.path.join(tree, 'zenjpeg/src')
     planes = os.path.join(src, 'color/planes.rs')
-    all_sites = sites(src)
+    set_name = os.environ.get('MUTATION_SET', 'colorspace')
+    if set_name not in ('colorspace', 'float-icc'):
+        sys.exit(f'MUTATION_SET={set_name!r}: expected colorspace or float-icc')
+    all_sites = sites(src, FLOAT_ICC_PATTERNS if set_name == 'float-icc' else PATTERNS)
     if sys.argv[3:4] == ['list']:
         for i, s in enumerate(all_sites):
             print(f'{i:02} {s["label"]}: {s["text"]}')
@@ -154,15 +253,13 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     if not os.path.exists(os.path.join(out_dir, 'src')):
         shutil.copytree(src, os.path.join(out_dir, 'src'))
-    cmd = shlex.split(os.environ.get('MUTATION_CMD_PREFIX', '')) + [
-        'cargo', 'test', '--release', '-p', 'zenjpeg', '--features', 'parallel',
-        '--test', 'colorspace_paths', '--', '--test-threads', '4']
+    cmd = shlex.split(os.environ.get('MUTATION_CMD_PREFIX', '')) + test_command(set_name)
     start = int(sys.argv[3]) if len(sys.argv) > 3 else 0
     end = int(sys.argv[4]) if len(sys.argv) > 4 else len(all_sites)
     planes_orig = open(planes).read()
     results = []
     try:
-        open(planes, 'w').write(planes_orig + HELPERS)
+        open(planes, 'w').write(planes_orig + (HELPERS if set_name == 'colorspace' else ''))
         for i, s in enumerate(all_sites[start:end], start):
             path = os.path.join(src, s['rel'])
             orig = open(path).read()

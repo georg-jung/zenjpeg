@@ -3,12 +3,13 @@
 use super::byte_encoders::{BytesEncoder, RgbEncoder, YCbCrPlanarEncoder};
 use super::encoder_types::{
     AqMode, ChromaSubsampling, ColorMode, DownsamplingMethod, HuffmanStrategy, PixelLayout,
-    ProgressiveScanMode, Quality, QuantTableConfig, QuantTableSource, ScanStrategy, TinyFileMode,
+    ProgressiveScanMode, QYbrIccProfile, QYbrSubsampling, Quality, QuantTableConfig, TinyFileMode,
     XybSubsampling,
 };
 use super::trellis::TrellisConfig;
 use crate::error::Result;
 use crate::types::EdgePaddingConfig;
+use alloc::sync::Arc;
 
 /// Boundary-continuity refinement mode (see [`EncoderConfig::boundary_rd`]).
 ///
@@ -21,7 +22,7 @@ use crate::types::EdgePaddingConfig;
 /// [`BoundaryRdConfig`] directly via `On(...)`.
 ///
 /// [issue #103]: https://github.com/imazen/zenjpeg/issues/103
-#[cfg(feature = "boundary-rd")]
+#[cfg(feature = "__boundary-rd")]
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[non_exhaustive]
 pub enum BoundaryRd {
@@ -69,7 +70,7 @@ pub enum BoundaryRd {
 ///
 /// Defaults are `0.0` / `1.0` — the adaptive gates are no-ops, keeping
 /// output bit-identical to the non-adaptive path.
-#[cfg(feature = "boundary-rd")]
+#[cfg(feature = "__boundary-rd")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct SeamPenalty {
@@ -91,7 +92,7 @@ pub struct SeamPenalty {
     retry_beta: f32,
 }
 
-#[cfg(feature = "boundary-rd")]
+#[cfg(feature = "__boundary-rd")]
 impl Default for SeamPenalty {
     fn default() -> Self {
         Self {
@@ -103,7 +104,7 @@ impl Default for SeamPenalty {
     }
 }
 
-#[cfg(feature = "boundary-rd")]
+#[cfg(feature = "__boundary-rd")]
 impl SeamPenalty {
     /// Construct a seam penalty with defaults.
     #[must_use]
@@ -182,7 +183,7 @@ impl SeamPenalty {
 /// of bytes/SSIM2 without regression on the other) triggered on a
 /// single image, far below the 70 % bar for keeping the knob. See
 /// `benchmarks/boundary_rd/zero_bias_targeted/` for the evidence.
-#[cfg(feature = "boundary-rd")]
+#[cfg(feature = "__boundary-rd")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct RetryPolicy {
@@ -196,7 +197,7 @@ pub struct RetryPolicy {
     max_retries: u8,
 }
 
-#[cfg(feature = "boundary-rd")]
+#[cfg(feature = "__boundary-rd")]
 impl Default for RetryPolicy {
     fn default() -> Self {
         Self {
@@ -206,7 +207,7 @@ impl Default for RetryPolicy {
     }
 }
 
-#[cfg(feature = "boundary-rd")]
+#[cfg(feature = "__boundary-rd")]
 impl RetryPolicy {
     /// Construct a retry policy with defaults.
     #[must_use]
@@ -247,7 +248,7 @@ impl RetryPolicy {
 /// adds the top-edge term and requires a per-column cache of the committed
 /// bottom-edge row from the iMCU above — one extra `blocks_w × 16 f32`
 /// buffer.
-#[cfg(feature = "boundary-rd")]
+#[cfg(feature = "__boundary-rd")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum NeighborScope {
@@ -259,7 +260,7 @@ pub enum NeighborScope {
     LeftAndAbove,
 }
 
-#[cfg(feature = "boundary-rd")]
+#[cfg(feature = "__boundary-rd")]
 impl NeighborScope {
     /// Whether this scope includes the above-neighbor term.
     #[must_use]
@@ -308,7 +309,7 @@ impl NeighborScope {
 /// `benchmarks/boundary_rd/low_q_full/per_class_per_q.csv`. Slight SSIM2
 /// cost (+0.17 to +0.20 pts BD-rate) at low Q is accepted in exchange for
 /// the larger BBS gain; at mid+high Q the tradeoff is strictly Pareto.
-#[cfg(feature = "boundary-rd")]
+#[cfg(feature = "__boundary-rd")]
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[non_exhaustive]
 pub struct BoundaryRdConfig {
@@ -317,7 +318,7 @@ pub struct BoundaryRdConfig {
     neighbors: NeighborScope,
 }
 
-#[cfg(feature = "boundary-rd")]
+#[cfg(feature = "__boundary-rd")]
 impl BoundaryRdConfig {
     /// Construct a config with all defaults (the currently-tuned
     /// best-we-know values — see [`BoundaryRdConfig::default`]).
@@ -480,7 +481,8 @@ pub struct EncoderConfig {
     /// Internal empirical/perceptual trellis RDO mode (set by hybrid presets & `auto_optimize`).
     pub(crate) trellis_rdo: super::trellis::TrellisRdoMode,
     /// Prepared segments for injection (EXIF, XMP, ICC, etc.) and MPF secondary images.
-    pub(crate) segments: Option<super::extras::EncoderSegments>,
+    // Cloning a config to override its segments must not copy discarded MPF payloads.
+    pub(crate) segments: Option<Arc<super::extras::EncoderSegments>>,
     /// Gaussian blur sigma applied before encoding (0.0 = disabled).
     ///
     /// A mild blur (σ=0.4) before JPEG encoding reduces file size ~5% with
@@ -499,16 +501,18 @@ pub struct EncoderConfig {
     /// which activates the optimizations (shared Huffman tables etc.) when
     /// the image pixel count falls below the heuristic's threshold.
     pub(crate) tiny_file_mode: TinyFileMode,
+    /// Embedded ICC profile selection for QYbr output (default: [`QYbrIccProfile::Auto`]).
+    pub(crate) qybr_icc_profile: QYbrIccProfile,
     /// Whether the caller explicitly chose a Huffman strategy via `.huffman(...)`.
     /// Prevents subsequent `.progressive(true)` / `.auto_optimize(true)` calls
     /// from silently overwriting an explicit `HuffmanStrategy::Fixed` or custom table.
     pub(crate) explicit_huffman: bool,
     /// Boundary-continuity refinement mode (issue #91 / PR #102).
     ///
-    /// Only present when the crate is built with `--features boundary-rd`.
+    /// Only present when the crate is built with `--features __boundary-rd`.
     /// The default is [`BoundaryRd::Off`]; the feature-on default build is
     /// byte-identical to a feature-off build.
-    #[cfg(feature = "boundary-rd")]
+    #[cfg(feature = "__boundary-rd")]
     pub(crate) boundary_rd_mode: BoundaryRd,
 }
 
@@ -557,6 +561,8 @@ impl EncoderConfig {
     ///
     /// # Notes
     /// - Requires linear RGB input (f32 or u16 pixel formats)
+    /// - Keeps linear f32 samples above 1.0 up to 256; larger values,
+    ///   infinity included, encode as 256 so coefficients stay in range
     /// - Embeds an ICC profile for proper color reproduction
     /// - Not all decoders support XYB JPEGs correctly
     ///
@@ -576,6 +582,24 @@ impl EncoderConfig {
             },
             // XYB doesn't need 16-bit quant tables (values >255 quantize to zero
             // anyway). SOF1 is forced separately via force_sof1 for DC categories.
+            allow_16bit_quant_tables: false,
+            ..Self::default_internal()
+        }
+    }
+
+    /// Create a QYbr constant-luminance opponent encoder configuration.
+    ///
+    /// QYbr codes sRGB into `[Y_cl, Rg, By]` in a standard 8-bit baseline or
+    /// progressive JPEG (`APP14 transform=0`, component IDs `'R','G','B'`) with
+    /// an embedded sRGB QYbr ICC v4 profile so external CMS-aware decoders
+    /// reproduce accurate sRGB while zenjpeg decodes directly in SIMD.
+    #[must_use]
+    pub fn qybr(quality: impl Into<Quality>, by_subsampling: QYbrSubsampling) -> Self {
+        Self {
+            quality: quality.into(),
+            color_mode: ColorMode::QYbr {
+                subsampling: by_subsampling,
+            },
             allow_16bit_quant_tables: false,
             ..Self::default_internal()
         }
@@ -678,6 +702,16 @@ impl EncoderConfig {
 
     #[doc(hidden)]
     #[must_use]
+    pub fn qybr_effort(
+        quality: impl Into<Quality>,
+        by_subsampling: QYbrSubsampling,
+        effort: super::encoder_types::Effort,
+    ) -> Self {
+        Self::qybr(quality, by_subsampling).optimization(effort.to_preset())
+    }
+
+    #[doc(hidden)]
+    #[must_use]
     pub fn grayscale_effort(
         quality: impl Into<Quality>,
         effort: super::encoder_types::Effort,
@@ -719,8 +753,9 @@ impl EncoderConfig {
             #[cfg(feature = "metadata")]
             record_history: Vec::new(),
             tiny_file_mode: TinyFileMode::Auto,
+            qybr_icc_profile: QYbrIccProfile::Auto,
             explicit_huffman: false,
-            #[cfg(feature = "boundary-rd")]
+            #[cfg(feature = "__boundary-rd")]
             boundary_rd_mode: BoundaryRd::Off,
         }
     }
@@ -787,32 +822,6 @@ impl EncoderConfig {
         self
     }
 
-    #[doc(hidden)]
-    #[must_use]
-    pub fn scan_mode(self, mode: ProgressiveScanMode) -> Self {
-        self.progressive(mode)
-    }
-
-    #[doc(hidden)]
-    #[must_use]
-    pub fn scan_strategy(self, strategy: ScanStrategy) -> Self {
-        self.progressive(match strategy {
-            ScanStrategy::Default => ProgressiveScanMode::Progressive,
-            ScanStrategy::Search => ProgressiveScanMode::ProgressiveSearch,
-            ScanStrategy::Mozjpeg => ProgressiveScanMode::ProgressiveMozjpeg,
-        })
-    }
-
-    #[doc(hidden)]
-    #[must_use]
-    pub fn optimize_scans(self, enable: bool) -> Self {
-        if enable {
-            self.progressive(ProgressiveScanMode::ProgressiveSearch)
-        } else {
-            self
-        }
-    }
-
     /// Set the quantization table configuration.
     ///
     /// This is the preferred way to configure quantization tables.
@@ -830,35 +839,6 @@ impl EncoderConfig {
     #[must_use]
     pub fn quant_table_config(mut self, config: QuantTableConfig) -> Self {
         self.quant_table_config = config;
-        self
-    }
-
-    /// Set the quantization table source.
-    ///
-    /// Convenience method. Prefer [`quant_table_config()`](Self::quant_table_config)
-    /// for full control — it bundles table source, chroma layout, and custom
-    /// tables into one type-safe enum.
-    ///
-    /// - `QuantTableSource::Jpegli` → preserves current chroma table layout
-    /// - `QuantTableSource::MozjpegDefault` → sets `MozjpegRobidoux` (always 2 tables)
-    #[must_use]
-    pub fn quant_source(mut self, source: QuantTableSource) -> Self {
-        match source {
-            QuantTableSource::Jpegli => {
-                // Preserve current config if already jpegli; otherwise default to Jpegli
-                if matches!(
-                    self.quant_table_config,
-                    QuantTableConfig::MozjpegRobidoux { .. } | QuantTableConfig::Custom(_)
-                ) {
-                    self.quant_table_config = QuantTableConfig::default();
-                }
-            }
-            QuantTableSource::MozjpegDefault => {
-                self.quant_table_config = QuantTableConfig::MozjpegRobidoux {
-                    chroma_quality: None,
-                };
-            }
-        }
         self
     }
 
@@ -968,17 +948,6 @@ impl EncoderConfig {
         }
     }
 
-    /// Enable or disable Huffman table optimization.
-    ///
-    /// When enabled (default), a two-pass encode computes optimal Huffman tables
-    /// from the image data. This produces the smallest files.
-    ///
-    #[doc(hidden)]
-    #[must_use]
-    pub fn optimize_huffman(self, enable: bool) -> Self {
-        self.huffman(enable)
-    }
-
     /// Set the Huffman table strategy.
     ///
     /// Accepts `bool`, `HuffmanStrategy`, or `HuffmanTableSet`.
@@ -995,7 +964,7 @@ impl EncoderConfig {
     /// ```rust,ignore
     /// use zenjpeg::encoder::{EncoderConfig, HuffmanStrategy, HuffmanTableSet};
     ///
-    /// // Boolean (same as old optimize_huffman)
+    /// // Boolean
     /// let config = EncoderConfig::ycbcr(85, sub).huffman(true);
     ///
     /// // Explicit strategy
@@ -1366,7 +1335,7 @@ impl EncoderConfig {
     }
 
     /// Update the color mode to YCbCr with the given subsampling, preserving all
-    /// other configured fields (quality, sharp_yuv, deringing, trellis, huffman, etc.).
+    /// other configured fields (quality, downsampling, deringing, trellis, Huffman tables, etc.).
     #[cfg(feature = "zencodec")]
     pub(crate) fn set_ycbcr_subsampling(&mut self, subsampling: ChromaSubsampling) {
         self.color_mode = ColorMode::YCbCr { subsampling };
@@ -1377,19 +1346,6 @@ impl EncoderConfig {
     #[must_use]
     pub fn custom_huffman_tables(self, tables: crate::huffman::optimize::HuffmanTableSet) -> Self {
         self.huffman(tables)
-    }
-
-    /// Enable or disable SharpYUV (GammaAwareIterative) downsampling.
-    ///
-    /// SharpYUV produces better color preservation on edges and thin lines,
-    /// at the cost of ~3x slower encoding.
-    #[must_use]
-    pub fn sharp_yuv(self, enable: bool) -> Self {
-        self.downsampling_method(if enable {
-            DownsamplingMethod::GammaAwareIterative
-        } else {
-            DownsamplingMethod::Box
-        })
     }
 
     /// Enable or disable overshoot deringing (enabled by default).
@@ -1507,6 +1463,7 @@ impl EncoderConfig {
     /// DQT CRC is taken from `jpeg`). `None` when disabled or no DQT found.
     #[cfg(feature = "metadata")]
     pub(crate) fn record_payload(&self, jpeg: &[u8]) -> Option<Vec<u8>> {
+        use super::encoder_types::ScanStrategy;
         use crate::detect::record::{
             ColorFront, DialScale, EncodeEntry, EncodeFlags, EncodeRecord, EncoderId,
             SubsamplingCode, TableSource, dqt_crc32,
@@ -1548,6 +1505,13 @@ impl EncoderConfig {
                     XybSubsampling::BQuarter => SubsamplingCode::Quarter,
                 },
             ),
+            ColorMode::QYbr { subsampling } => (
+                ColorFront::QYbr,
+                match subsampling {
+                    QYbrSubsampling::Full => SubsamplingCode::Full,
+                    QYbrSubsampling::ByQuarter => SubsamplingCode::Quarter,
+                },
+            ),
             ColorMode::Grayscale => (ColorFront::Grayscale, SubsamplingCode::NotApplicable),
             ColorMode::Rgb => (ColorFront::Rgb, SubsamplingCode::NotApplicable),
         };
@@ -1561,6 +1525,13 @@ impl EncoderConfig {
                 quality: self.quality,
                 table_config: &self.quant_table_config,
                 use_xyb: matches!(self.color_mode, ColorMode::Xyb { .. }),
+                use_qybr: matches!(self.color_mode, ColorMode::QYbr { .. }),
+                is_qybr_quarter: matches!(
+                    self.color_mode,
+                    ColorMode::QYbr {
+                        subsampling: QYbrSubsampling::ByQuarter
+                    }
+                ),
                 use_rgb: matches!(self.color_mode, ColorMode::Rgb),
                 is_420: matches!(
                     self.color_mode,
@@ -1654,12 +1625,29 @@ impl EncoderConfig {
         self.tiny_file_mode
     }
 
-    // === Boundary-RD (issue #91, feature = "boundary-rd") ===
+    /// Control which sRGB ICC v4 profile is embedded in QYbr JPEGs.
+    ///
+    /// Defaults to [`QYbrIccProfile::Auto`], which embeds the compact 1,292-byte
+    /// (`4×9×7`) profile below 400,000 pixels and the accurate 2,024-byte (`5×11×9`)
+    /// profile at or above 400,000 pixels. Ignored for non-QYbr color modes.
+    #[must_use]
+    pub fn qybr_icc_profile(mut self, profile: QYbrIccProfile) -> Self {
+        self.qybr_icc_profile = profile;
+        self
+    }
+
+    /// Get the configured QYbr ICC profile selection mode.
+    #[must_use]
+    pub fn get_qybr_icc_profile(&self) -> QYbrIccProfile {
+        self.qybr_icc_profile
+    }
+
+    // === Boundary-RD (issue #91, feature = "__boundary-rd") ===
 
     /// Enable or disable boundary-continuity refinement (issue #91).
     ///
     /// **Opt-in Cargo feature.** Only available when the crate is built
-    /// with `--features boundary-rd`. Without that feature, the whole
+    /// with `--features __boundary-rd`. Without that feature, the whole
     /// refinement code path (types, state, and hot-path dispatch) is
     /// compiled out; callers only see the `Off`-equivalent default.
     ///
@@ -1705,7 +1693,7 @@ impl EncoderConfig {
     /// This setting is a no-op when trellis quantization is active (the
     /// trellis code path has its own boundary-D-augment, which landed as
     /// a near-zero result in #91).
-    #[cfg(feature = "boundary-rd")]
+    #[cfg(feature = "__boundary-rd")]
     #[must_use]
     pub fn boundary_rd(mut self, mode: BoundaryRd) -> Self {
         self.boundary_rd_mode = mode;
@@ -1720,7 +1708,7 @@ impl EncoderConfig {
     /// This is the resolver at the public-API → internal-flat-state
     /// boundary: the composable public [`BoundaryRdConfig`] is unpacked
     /// here into the flat struct.
-    #[cfg(feature = "boundary-rd")]
+    #[cfg(feature = "__boundary-rd")]
     #[must_use]
     pub(crate) fn resolve_boundary_rd(&self) -> Option<super::strip::BoundaryRdFlat> {
         match self.boundary_rd_mode {
@@ -1739,29 +1727,34 @@ impl EncoderConfig {
         // The 2-table shared-chroma layouts and Robidoux psychovisual
         // tables are YCbCr concepts; they have no defined meaning for
         // X,Y,B channels.
-        if matches!(self.color_mode, ColorMode::Xyb { .. }) {
+        if matches!(
+            self.color_mode,
+            ColorMode::Xyb { .. } | ColorMode::QYbr { .. }
+        ) {
+            let mode_name = if matches!(self.color_mode, ColorMode::QYbr { .. }) {
+                "QYbr"
+            } else {
+                "XYB"
+            };
             match self.quant_table_config {
                 QuantTableConfig::ZenSharedChroma { .. }
                 | QuantTableConfig::JpegliSharedChroma { .. } => {
-                    return Err(crate::error::Error::invalid_config(
-                        "XYB color mode requires per-component quant tables; \
+                    return Err(crate::error::Error::invalid_config(format!(
+                        "{mode_name} color mode requires per-component quant tables; \
                          shared-chroma tables are YCbCr-only"
-                            .into(),
-                    ));
+                    )));
                 }
                 QuantTableConfig::MozjpegRobidoux { .. } => {
-                    return Err(crate::error::Error::invalid_config(
+                    return Err(crate::error::Error::invalid_config(format!(
                         "MozjpegRobidoux tables are YCbCr psychovisual tables; \
-                         use QuantTableConfig::Zen (default), Jpegli, or Custom for XYB"
-                            .into(),
-                    ));
+                         use QuantTableConfig::Zen (default), Jpegli, or Custom for {mode_name}"
+                    )));
                 }
                 QuantTableConfig::PiecewiseV4 => {
-                    return Err(crate::error::Error::invalid_config(
+                    return Err(crate::error::Error::invalid_config(format!(
                         "PiecewiseV4 anchors are YCbCr-trained; \
-                         use QuantTableConfig::Zen (default), Jpegli, or Custom for XYB"
-                            .into(),
-                    ));
+                         use QuantTableConfig::Zen (default), Jpegli, or Custom for {mode_name}"
+                    )));
                 }
                 _ => {}
             }
@@ -1831,7 +1824,7 @@ impl EncoderConfig {
         layout: PixelLayout,
     ) -> Result<BytesEncoder> {
         self.validate()?;
-        BytesEncoder::new(self.clone(), width, height, layout, None, None, None)
+        self.request().encode_from_bytes(width, height, layout)
     }
 
     /// Create an encoder from rgb crate pixel types.
@@ -1858,7 +1851,7 @@ impl EncoderConfig {
         height: u32,
     ) -> Result<RgbEncoder<P>> {
         self.validate()?;
-        RgbEncoder::new(self.clone(), width, height, None, None, None)
+        self.request().encode_from_rgb(width, height)
     }
 
     /// Create an encoder from planar YCbCr data.
@@ -1903,7 +1896,7 @@ impl EncoderConfig {
             ));
         }
 
-        YCbCrPlanarEncoder::new(self.clone(), width, height, None, None, None)
+        self.request().encode_from_ycbcr_planar(width, height)
     }
 
     // === One-shot Convenience ===
@@ -2064,7 +2057,7 @@ impl EncoderConfig {
 
         let subsampling = match self.color_mode {
             ColorMode::YCbCr { subsampling } => subsampling.into(),
-            ColorMode::Xyb { .. } => crate::types::Subsampling::S444,
+            ColorMode::Xyb { .. } | ColorMode::QYbr { .. } => crate::types::Subsampling::S444,
             ColorMode::Grayscale => crate::types::Subsampling::S444,
             ColorMode::Rgb => crate::types::Subsampling::S444,
         };
@@ -2108,7 +2101,7 @@ impl EncoderConfig {
 
         let subsampling = match self.color_mode {
             ColorMode::YCbCr { subsampling } => subsampling.into(),
-            ColorMode::Xyb { .. } => crate::types::Subsampling::S444,
+            ColorMode::Xyb { .. } | ColorMode::QYbr { .. } => crate::types::Subsampling::S444,
             ColorMode::Grayscale => crate::types::Subsampling::S444,
             ColorMode::Rgb => crate::types::Subsampling::S444,
         };
@@ -2220,7 +2213,7 @@ impl EncoderConfig {
     /// ```
     #[must_use]
     pub fn with_segments(mut self, segments: super::extras::EncoderSegments) -> Self {
-        self.segments = Some(segments);
+        self.segments = Some(Arc::new(segments));
         self
     }
 
@@ -2231,10 +2224,7 @@ impl EncoderConfig {
     /// [`with_segments`](Self::with_segments).
     #[must_use]
     pub fn add_segment(mut self, marker: u8, data: Vec<u8>) -> Self {
-        use super::extras::EncoderSegments;
-        self.segments
-            .get_or_insert_with(EncoderSegments::new)
-            .add_raw_mut(marker, data);
+        Arc::make_mut(self.segments.get_or_insert_default()).add_raw_mut(marker, data);
         self
     }
 
@@ -2253,10 +2243,7 @@ impl EncoderConfig {
     /// ```
     #[must_use]
     pub fn add_mpf_image(mut self, jpeg: Vec<u8>, typ: super::extras::MpfImageType) -> Self {
-        use super::extras::EncoderSegments;
-        self.segments
-            .get_or_insert_with(EncoderSegments::new)
-            .add_mpf_image_mut(jpeg, typ);
+        Arc::make_mut(self.segments.get_or_insert_default()).add_mpf_image_mut(jpeg, typ);
         self
     }
 
@@ -2272,7 +2259,7 @@ impl EncoderConfig {
     /// Get the configured segments, if any.
     #[must_use]
     pub fn get_segments(&self) -> Option<&super::extras::EncoderSegments> {
-        self.segments.as_ref()
+        self.segments.as_deref()
     }
 }
 
@@ -2343,7 +2330,7 @@ mod tests {
     fn test_builder_pattern() {
         let config = EncoderConfig::ycbcr(85, ChromaSubsampling::None)
             .progressive(true)
-            .sharp_yuv(true);
+            .downsampling_method(crate::encoder::DownsamplingMethod::GammaAwareIterative);
 
         assert!(matches!(config.quality, Quality::ApproxJpegli(85.0)));
         assert!(config.scan_mode.is_progressive());
@@ -2362,11 +2349,11 @@ mod tests {
 
     #[test]
     fn test_progressive_preserves_explicit_huffman_and_validates() {
-        // Explicit `optimize_huffman(false)` is NOT silently overwritten by `progressive(true)`,
-        // so both call orders (`optimize_huffman(false).progressive(true)` and
-        // `progressive(true).optimize_huffman(false)`) fail `validate()` identically.
+        // Explicit `huffman(false)` is NOT silently overwritten by `progressive(true)`,
+        // so both call orders (`huffman(false).progressive(true)` and
+        // `progressive(true).huffman(false)`) fail `validate()` identically.
         let config = EncoderConfig::ycbcr(90.0, ChromaSubsampling::None)
-            .optimize_huffman(false)
+            .huffman(false)
             .progressive(true);
         assert!(matches!(config.huffman, HuffmanStrategy::Fixed));
         assert!(config.validate().is_err());
@@ -2837,13 +2824,13 @@ mod tests {
         }
         let hdr_bytes: &[u8] = bytemuck::cast_slice(&hdr);
 
-        // YCbCr Reinhard-tone-maps linear 2.5 -> 2.5/3.5 -> sRGB ~220;
+        // YCbCr clamps linear 2.5 to white;
         // XYB preserves > 1.0 luma (scaled_y * 255 > 255, triggering negative
         // deringing DC headroom) and must decode to white (>= 250), never wrap dark.
         for (cfg, min_luma) in [
             (
                 EncoderConfig::ycbcr(90, ChromaSubsampling::None).deringing(true),
-                215u8,
+                250u8,
             ),
             (
                 EncoderConfig::xyb(90, XybSubsampling::Full).deringing(true),
@@ -2886,5 +2873,15 @@ mod tests {
             .expect("Q100 checkerboard decode");
         assert_eq!(dec.width(), w);
         assert_eq!(dec.height(), h);
+    }
+
+    #[test]
+    fn qybr_icc_profile_builder_roundtrip() {
+        let cfg = EncoderConfig::qybr(85.0, QYbrSubsampling::ByQuarter);
+        assert_eq!(cfg.get_qybr_icc_profile(), QYbrIccProfile::Auto);
+        let cfg = cfg.qybr_icc_profile(QYbrIccProfile::Accurate);
+        assert_eq!(cfg.get_qybr_icc_profile(), QYbrIccProfile::Accurate);
+        let cfg = cfg.qybr_icc_profile(QYbrIccProfile::Compact);
+        assert_eq!(cfg.get_qybr_icc_profile(), QYbrIccProfile::Compact);
     }
 }

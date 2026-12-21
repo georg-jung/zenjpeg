@@ -55,12 +55,12 @@ const GAMMA_OFFSET: f32 = MATCH_GAMMA_OFFSET / K_INPUT_SCALING;
 // Scalar primitives (inlined, will be autovectorized)
 // ============================================================================
 
-/// `a * b + c`, fused except on wasm32. WebAssembly has no scalar or strict
-/// SIMD fused operation, so `f32::mul_add` is a software `fmaf` call per value
-/// there; like `mul_add_relaxed` elsewhere in the AQ, it rounds twice instead.
+/// `a * b + c`, fused except on wasm32, like `MulAddTier::mul_add_tier`.
+/// WebAssembly has no scalar fused operation, so `f32::mul_add` is a software
+/// `fmaf` call per value there; only the test-only `__precise-fma` keeps it.
 #[inline(always)]
 fn mul_add(a: f32, b: f32, c: f32) -> f32 {
-    if cfg!(target_arch = "wasm32") {
+    if cfg!(all(target_arch = "wasm32", not(feature = "__precise-fma"))) {
         a * b + c
     } else {
         a.mul_add(b, c)

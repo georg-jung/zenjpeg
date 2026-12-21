@@ -29,6 +29,8 @@ pub enum ColorSpace {
     Ycck = 5,
     /// XYB color space (jpegli's perceptual color space)
     Xyb = 6,
+    /// QYbr constant-luminance opponent color space (zenjpeg ICC-tagged)
+    QYbr = 7,
 }
 
 impl ColorSpace {
@@ -38,7 +40,7 @@ impl ColorSpace {
         match self {
             Self::Unknown => 0,
             Self::Grayscale => 1,
-            Self::Rgb | Self::YCbCr | Self::Xyb => 3,
+            Self::Rgb | Self::YCbCr | Self::Xyb | Self::QYbr => 3,
             Self::Cmyk | Self::Ycck => 4,
         }
     }
@@ -122,6 +124,11 @@ impl PixelFormat {
             Self::RgbF32 => 12,
             Self::RgbaF32 => 16,
         }
+    }
+
+    /// Interleaved samples per pixel, including alpha or padding.
+    pub(crate) const fn stored_channels(self) -> usize {
+        self.num_channels() + self.has_alpha_or_padding() as usize
     }
 
     /// Returns the number of color channels (excluding alpha/padding).
@@ -306,8 +313,9 @@ impl From<crate::encode::encoder_types::PixelLayout> for PixelFormat {
             PixelLayout::RgbF32Linear => Self::RgbF32,
             PixelLayout::RgbxF32Linear | PixelLayout::RgbaF32Linear => Self::RgbaF32,
             PixelLayout::GrayF32Linear => Self::GrayF32,
-            // YCbCr layouts don't have direct legacy equivalents
-            PixelLayout::YCbCr8 | PixelLayout::YCbCrF32 => Self::Rgb,
+            // Pre-converted YCbCr is sized like RGB of its sample type.
+            PixelLayout::YCbCr8 => Self::Rgb,
+            PixelLayout::YCbCrF32 => Self::RgbF32,
         }
     }
 }

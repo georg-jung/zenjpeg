@@ -126,7 +126,7 @@ fn run_decode_matrix(data: &[u8]) {
         PixelFormat::Bgra,
     ] {
         let _ = Decoder::new()
-            .output_format(format)
+            .with_output(format)
             .max_pixels(MAX_PX)
             .decode(data, Unstoppable);
     }
@@ -139,7 +139,10 @@ fn run_decode_matrix(data: &[u8]) {
         OutputTarget::LinearF32Precise,
     ] {
         let _ = Decoder::new()
-            .output_target(target)
+            .with_output(zenjpeg::decoder::Output::Pixels {
+                format: None,
+                target,
+            })
             .max_pixels(MAX_PX)
             .decode(data, Unstoppable);
     }
@@ -339,7 +342,7 @@ fn run_differential(data: &[u8]) {
     use zune_jpeg::JpegDecoder;
 
     let ours = Decoder::new()
-        .output_format(PixelFormat::Rgb)
+        .with_output(PixelFormat::Rgb)
         .max_pixels(MAX_PX)
         .decode(data, Unstoppable);
 
@@ -704,7 +707,7 @@ fn run_encode_and_roundtrip(data: &[u8]) {
             EncoderConfig::ycbcr(quality, subsampling)
         }
         .progressive(progressive)
-        .optimize_huffman(optimize_huffman);
+        .huffman(optimize_huffman);
 
         if let Ok(mut enc) = config.encode_from_bytes(w, h, layout) {
             let _ = enc.push_packed(&pixels, Unstoppable);
@@ -726,7 +729,7 @@ fn run_encode_and_roundtrip(data: &[u8]) {
         return;
     };
     let Ok(decoded) = Decoder::new()
-        .output_format(PixelFormat::Rgb)
+        .with_output(PixelFormat::Rgb)
         .max_pixels(MAX_PX)
         .decode(&encoded, Unstoppable)
     else {

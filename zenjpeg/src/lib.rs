@@ -12,13 +12,8 @@
 //! Both encoding (`zenjpeg::encoder`) and decoding (`zenjpeg::decoder`) are
 //! enabled by default.
 //!
-//! **Optional features:**
-//! - `parallel` - Multi-threaded encoding/decoding via rayon
-//! - `moxcms` - ICC color management via moxcms (pure Rust)
-//! - `ultrahdr` - UltraHDR gain map support
-//! - `zencodec` - Unified `zencodec` trait adapters
-//!
-//! See [Feature Flags](#feature-flags) section below for details.
+//! Decoders return pixels in the file's colour space with its ICC profile;
+//! zenjpeg does no colour management. See [Feature Flags](#feature-flags).
 //!
 //! ## Quick Start
 //!
@@ -77,7 +72,7 @@
 //! // YCbCr mode (standard JPEG - most compatible)
 //! let config = EncoderConfig::ycbcr(85, ChromaSubsampling::Quarter)
 //!     .progressive(true)                        // Progressive JPEG (~3% smaller)
-//!     .sharp_yuv(true)                          // Better color edges (~3x slower)
+//!     .downsampling_method(zenjpeg::encoder::DownsamplingMethod::GammaAwareIterative)
 //!     .icc_profile(bytes);                      // Attach ICC profile
 //!
 //! // XYB mode (perceptual color space - better quality)
@@ -142,27 +137,36 @@
 //!
 //! ## Feature Flags
 //!
-//! | Feature | Default | Description | When to Use |
-//! |---------|---------|-------------|-------------|
-//! | `decoder` | — | Deprecated no-op (the decoder is always compiled) | Kept so `zenjpeg/decoder` doesn't break downstream |
-//! | `std` | — | Legacy (std is always required) | Kept so `zenjpeg/std` doesn't break downstream |
-//! | `moxcms` | ❌ No | ICC color management via moxcms (pure Rust) | Color-managed decode pipelines |
-//! | `parallel` | ❌ No | Multi-threaded encoding via rayon | Large images (4K+), server workloads |
-//! | `ultrahdr` | ❌ No | UltraHDR HDR gain map support | Encoding/decoding HDR JPEGs |
-//! | `trellis` | ✅ Yes | Trellis quantization (mozjpeg-style) | Keep enabled for best compression |
-//! | `yuv` | ✅ Yes | SharpYUV chroma downsampling | Keep enabled for quality |
+//! | Feature | Default | Adds |
+//! |---------|---------|------|
+//! | `extended-jpeg` | yes | Arithmetic coding, 12-bit DCT and lossless (SOF3) decoding |
+//! | `metadata` | yes | XMP parsing: `container::xmp`, gain-map extraction, GContainer directories |
+//! | `parallel` | no | Multi-threaded encoding and decoding via rayon |
+//! | `zencodec` | no | `zencodec` trait adapters |
+//! | `ultrahdr` | no | Ultra HDR gain-map encoding and decoding |
+//! | `layout` | no | Lossless transforms and decode→resize→encode via zenresize |
+//! | `recompress` | no | JPEG→JPEG recompression |
+//! | `metadata-rewrite` | no | Lossless metadata rewriting |
+//! | `extended-metadata` | no | Structural inspection and validated metadata reassembly |
+//! | `inventory` | no | `zencodec` inventory: a byte-exact map of a file's parts |
+//! | `controlled-decode` | no | `zencodec` controlled decoding within a storage budget |
+//! | `fast-restoration` | no | Realtime ×1 neural JPEG artifact removal with DCT consistency projection |
+//! | `smart-restoration` | no | Learned pixel+coefficient smart routing and `zenanalyze-api` offer reuse |
+//!
+//! Features whose names start with `__` are internal and unstable: tests,
+//! benchmarks, research and diagnostics. They are not covered by semver.
 //!
 //! ### Common Configurations
 //!
 //! ```toml
 //! # Decode + encode (most common)
-//! zenjpeg = "0.8"
+//! zenjpeg = "0.9"
 //!
 //! # High-performance server
-//! zenjpeg = { version = "0.8", features = ["parallel"] }
+//! zenjpeg = { version = "0.9", features = ["parallel"] }
 //!
 //! # UltraHDR support
-//! zenjpeg = { version = "0.8", features = ["ultrahdr"] }
+//! zenjpeg = { version = "0.9", features = ["ultrahdr"] }
 //! ```
 //!
 //! ## Capabilities
@@ -347,3 +351,13 @@ pub use streaming::StreamThreadConfig;
 
 #[cfg(feature = "metadata-rewrite")]
 pub mod metadata;
+
+/// Neural JPEG artifact removal powered by `zensr`.
+///
+/// Enable with `fast-restoration` (embeds the 86 KiB realtime model with
+/// header/coefficient routing via [`decoder::Restoration::fast`]) or
+/// `smart-restoration` (strictly additive: adds [`decoder::Restoration::smart`]
+/// and two-way `zenanalyze-api` offer reuse on [`decoder::DecodeRequest`] and
+/// [`decoder::DecodeResult`] without changing [`decoder::Restoration::fast`]).
+#[cfg(feature = "fast-restoration")]
+pub mod restoration;

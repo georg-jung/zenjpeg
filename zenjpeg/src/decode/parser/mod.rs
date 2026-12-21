@@ -16,7 +16,7 @@ pub(in crate::decode) mod component_rows;
 mod fast_integer;
 mod markers;
 mod native_metadata;
-mod output;
+pub(super) mod output;
 pub(crate) mod output_helpers;
 #[cfg(feature = "extended-jpeg")]
 pub(in crate::decode) mod predictive;
@@ -142,9 +142,8 @@ pub(in crate::decode) fn empty_huffman_tables() -> Result<HuffmanTables> {
 ///
 /// Bundles the parser fields that `ScanlineReader` needs, replacing
 /// the previous 16-parameter constructor. Created via `JpegParser::into_scan_data()`.
-pub(crate) struct ParsedScanData<'a> {
+pub(crate) struct ParsedScanData {
     pub precision: u8,
-    pub data: &'a [u8],
     pub width: u32,
     pub height: u32,
     pub num_components: u8,
@@ -159,38 +158,27 @@ pub(crate) struct ParsedScanData<'a> {
     pub restart_interval: u16,
     /// The frame's colour model and sampling shape, decided at SOF.
     pub color_model: ColorModel,
+    #[cfg(feature = "parallel")]
     pub shape: FrameShape,
     /// Whether the first scan carries every component (see
     /// [`PathPlan::interleaved`]).
+    #[cfg(any(feature = "parallel", feature = "zencodec"))]
     pub interleaved: bool,
+    /// Preserve both restart and entropy recovery when extracting a scan.
+    pub strictness: Strictness,
 }
 
-impl<'a> ParsedScanData<'a> {
-    /// Release the borrow on the underlying data by replacing it with an
-    /// empty slice, returning a `ParsedScanData<'static>`.
-    ///
-    /// All non-data fields are preserved. This is used when the caller will
-    /// supply owned data separately (via `ScanlineReader::from_scan_data_cow`).
-    pub(super) fn into_owned(self) -> ParsedScanData<'static> {
-        ParsedScanData {
-            precision: self.precision,
-            data: &[],
-            width: self.width,
-            height: self.height,
-            num_components: self.num_components,
-            h_samp: self.h_samp,
-            v_samp: self.v_samp,
-            quant_tables: self.quant_tables,
-            quant_indices: self.quant_indices,
-            dc_tables: self.dc_tables,
-            ac_tables: self.ac_tables,
-            table_mapping: self.table_mapping,
-            scan_data_start: self.scan_data_start,
-            restart_interval: self.restart_interval,
-            color_model: self.color_model,
-            shape: self.shape,
-            interleaved: self.interleaved,
-        }
+impl ParsedScanData {
+    /// Resolve `IdctMethod::Auto` (and 1-component normalization) from this
+    /// scan's SOF sampling factors, bit precision, color model, and luma DQT.
+    pub(crate) fn resolve_idct_method(&self, method: super::IdctMethod) -> super::IdctMethod {
+        let n = self.num_components as usize;
+        let is_444 = n == 3 && (self.h_samp, self.v_samp) == ([1, 1, 1], [1, 1, 1]);
+        let luma_quant = self
+            .quant_tables
+            .get(self.quant_indices[0])
+            .and_then(Option::as_ref);
+        method.resolve_for_frame(self.precision, n, self.color_model, is_444, luma_quant)
     }
 }
 
@@ -216,7 +204,7 @@ pub(crate) struct JpegParser<'a> {
     /// Lazily resolve category-16 tables preceding SOF, once per parser.
     pub(super) lossless_tables: Option<bool>,
     pub(crate) num_components: u8,
-    pub(super) mode: JpegMode,
+    pub(crate) mode: JpegMode,
 
     // Component info
     pub(super) components: [Component; MAX_COMPONENTS],
@@ -303,9 +291,6 @@ pub(crate) struct JpegParser<'a> {
     /// bounded MCU strip scratch infallible. `Fallible` / `Infallible` force
     /// one path everywhere. See [`crate::foundation::alloc`].
     pub(super) alloc_pref: zencodec::resources::AllocPreference,
-
-    /// Force f32 IDCT path (set by dimension-swapping transforms for exact results).
-    pub(super) force_f32_idct: bool,
 
     /// Thread control: 0=auto, 1=force sequential.
     pub(super) num_threads: usize,
@@ -486,7 +471,6 @@ impl<'a> JpegParser<'a> {
             warnings: Vec::new(),
             arith_dc_cond: [(0, 1); crate::entropy::arithmetic::NUM_ARITH_TBLS], // Default L=0, U=1
             arith_ac_kx: [5; crate::entropy::arithmetic::NUM_ARITH_TBLS],        // Default Kx=5
-            force_f32_idct: false,
             jbrd_scans: None,
             jbrd_padding_bits: None,
         })
@@ -1361,6 +1345,8 @@ impl<'a> JpegParser<'a> {
             subsampling,
             has_icc_profile: icc_profile.is_some(),
             is_xyb,
+            #[cfg(feature = "zencodec")]
+            strip_capable: self.plan().strip(),
             icc_profile,
             exif,
             xmp,
@@ -1372,7 +1358,7 @@ impl<'a> JpegParser<'a> {
     ///
     /// This bundles all the parser fields needed by `ScanlineReader::new()`,
     /// including the colour model decided at SOF.
-    pub(crate) fn into_scan_data(mut self, is_grayscale: bool) -> Result<ParsedScanData<'a>> {
+    pub(crate) fn into_scan_data(mut self, is_grayscale: bool) -> Result<ParsedScanData> {
         let scan = self.find_scan_info()?;
         self.into_parsed_scan_data(is_grayscale, scan)
     }
@@ -1382,15 +1368,14 @@ impl<'a> JpegParser<'a> {
         mut self,
         is_grayscale: bool,
         require_stable_color: bool,
-    ) -> Result<(ParsedScanData<'a>, JpegInfo)> {
+    ) -> Result<(ParsedScanData, JpegInfo)> {
         let scan = self.find_scan_info()?;
         if require_stable_color {
             let components = &self.components[..self.num_components as usize];
-            let icc_is_xyb = self
-                .icc_profile
-                .as_deref()
-                .is_some_and(crate::color::icc::is_xyb_profile);
-            if ColorModel::decide(components, self.color_markers, icc_is_xyb) != self.color_model {
+            let icc_transform =
+                super::color_model::IccColorTransform::from_icc(self.icc_profile.as_deref());
+            if ColorModel::decide(components, self.color_markers, icc_transform) != self.color_model
+            {
                 return Err(Error::unsupported_feature(
                     "native JPEG color model changes before the first scan",
                 ));
@@ -1405,7 +1390,7 @@ impl<'a> JpegParser<'a> {
         self,
         is_grayscale: bool,
         scan_info: ScanInfo,
-    ) -> Result<ParsedScanData<'a>> {
+    ) -> Result<ParsedScanData> {
         // Extract sampling factors
         let h_samp = if is_grayscale {
             [
@@ -1467,7 +1452,6 @@ impl<'a> JpegParser<'a> {
 
         Ok(ParsedScanData {
             precision: self.precision,
-            data: self.data,
             width: self.width,
             height: self.height,
             num_components: self.num_components,
@@ -1481,8 +1465,11 @@ impl<'a> JpegParser<'a> {
             scan_data_start: scan_info.data_start,
             restart_interval: self.restart_interval,
             color_model: self.color_model,
+            #[cfg(feature = "parallel")]
             shape: self.shape,
+            #[cfg(any(feature = "parallel", feature = "zencodec"))]
             interleaved: self.interleaved,
+            strictness: self.strictness,
         })
     }
 
@@ -1544,24 +1531,8 @@ impl<'a> JpegParser<'a> {
             let blocks_wide = mcu_cols * h_samp;
             let blocks_high = mcu_rows * v_samp;
 
-            // Flatten `Vec<[i16; 64]>` → `Vec<i16>`. This must allocate (safe
-            // Rust has no zero-copy reinterpret between the two layouts), so
-            // *take* each component's blocks rather than borrowing them: the
-            // source is freed as soon as it has been flattened, leaving the
-            // peak at "all destinations + one source" instead of "all
-            // destinations + all sources" (i.e. 2× coefficient memory).
-            // Measured (4096×4096 progressive scanline decode, peak RSS via
-            // VmHWM): 4:4:4 12.50 → 8.48 bytes/px, 4:2:0 6.29 → 5.26. Both now
-            // sit below the RGB buffered path they replaced (9.50 / 6.32).
-            // Exact-capacity so the flatten can't double-grow, and fallible
-            // because block counts come from untrusted input.
-            let src = core::mem::take(&mut self.coeffs[i]);
-            let mut coeffs: Vec<i16> =
-                try_with_capacity(src.len() * DCT_BLOCK_SIZE, "extract_coefficients")?;
-            for block in &src {
-                coeffs.extend_from_slice(block);
-            }
-            drop(src);
+            // Preserve zigzag order and transfer the allocation in place.
+            let coeffs = core::mem::take(&mut self.coeffs[i]).into_flattened();
 
             let original = self.components[i].quant_table_idx as usize;
             let table = self.component_quant[i].or(self.quant_tables[original]);
@@ -1742,5 +1713,25 @@ impl JpegParser<'_> {
     /// decode paths, and there is no chroma for the jpegli tuning to matter.
     pub(crate) fn apply_idct_method(&mut self, method: super::IdctMethod) {
         self.idct_method = method.for_components(self.num_components as usize);
+    }
+
+    /// Resolve `IdctMethod::Auto` once SOF and DQT markers are in place.
+    pub(super) fn resolve_auto_idct(&mut self) {
+        let n = self.num_components as usize;
+        let is_444 = n == 3
+            && self.components[..3]
+                .iter()
+                .all(|c| (c.h_samp_factor, c.v_samp_factor) == (1, 1));
+        let luma_quant = self
+            .quant_tables
+            .get(self.components[0].quant_table_idx as usize)
+            .and_then(Option::as_ref);
+        self.idct_method = self.idct_method.resolve_for_frame(
+            self.precision,
+            n,
+            self.color_model,
+            is_444,
+            luma_quant,
+        );
     }
 }

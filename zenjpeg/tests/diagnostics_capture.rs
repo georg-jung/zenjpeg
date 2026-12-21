@@ -129,7 +129,7 @@ fn capture_matches_final_jpeg_and_is_byte_neutral() {
                     ProgressiveScanMode::Baseline
                 };
                 check(
-                    EncoderConfig::ycbcr(83.0, sub).scan_mode(mode),
+                    EncoderConfig::ycbcr(83.0, sub).progressive(mode),
                     w,
                     h,
                     &pixels,
@@ -138,8 +138,8 @@ fn capture_matches_final_jpeg_and_is_byte_neutral() {
         }
         check(
             EncoderConfig::ycbcr(83.0, ChromaSubsampling::Quarter)
-                .scan_mode(ProgressiveScanMode::Baseline)
-                .optimize_huffman(false),
+                .progressive(ProgressiveScanMode::Baseline)
+                .huffman(false),
             w,
             h,
             &pixels,
@@ -173,7 +173,7 @@ fn capture_rejects_late_installation() {
     assert!(encoder.capture_diagnostics().is_err());
 }
 
-#[cfg(feature = "boundary-rd")]
+#[cfg(feature = "__boundary-rd")]
 #[test]
 fn capture_matches_boundary_refinement() {
     use zenjpeg::encoder::{BoundaryRd, BoundaryRdConfig};

@@ -3,7 +3,6 @@
 //! This module contains the configuration enums and structs used to control
 //! JPEG decoding behavior.
 
-use crate::color::icc::TargetColorSpace;
 use crate::foundation::alloc::{DEFAULT_MAX_MEMORY, DEFAULT_MAX_PIXELS};
 use crate::lossless::LosslessTransform;
 use crate::types::Dimensions;
@@ -129,7 +128,7 @@ pub enum ChromaUpsampling {
 ///
 /// The default is `Libjpeg` (since 2026-07-15): it is both the more accurate
 /// integer kernel and byte-exact with libjpeg-turbo/mozjpeg/djpeg. Set
-/// `.idct_method(IdctMethod::Jpegli)` explicitly to opt into the faster 12-bit
+/// `Reconstruction::Integer(IdctMethod::Jpegli)` to opt into the faster 12-bit
 /// kernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
@@ -209,29 +208,100 @@ pub enum IdctMethod {
     /// targets receive the same saturated 8-bit samples (there is no unclamped
     /// fast-integer kernel).
     LibjpegFast,
+
+    /// 13-bit Loeffler IDCT retaining 3 fractional bits (`Q.3` centered:
+    /// `round((sample - 128) * 8)`, clamped `[-2047, 2047]`) into chroma
+    /// upsampling and YCbCr→RGB conversion instead of truncating each
+    /// component to 8-bit integers after IDCT.
+    ///
+    /// Eliminates intermediate 8-bit quantization between IDCT and color
+    /// conversion, matching floating-point `SrgbF32` decode within ~0.02%
+    /// BD-rate (~2.4% smaller equivalent bitrate on YCbCr 4:4:4 and ~1.6% on
+    /// YCbCr 4:2:0 versus default [`Libjpeg`](Self::Libjpeg)) while staying on
+    /// the integer SIMD decode paths (zero float planes, ~same throughput).
+    ///
+    /// Output differs from libjpeg-turbo by ±1 where fractional chroma or luma
+    /// rounds more accurately. Applies to 8-bit YCbCr frames; 1-component
+    /// grayscale, RGB identity, 12-bit, and raw native-i16 planar reads use
+    /// [`Libjpeg`](Self::Libjpeg).
+    Fractional,
+
+    /// Automatically pick the most accurate integer IDCT per frame from the
+    /// JPEG's SOF sampling factors and luma quantization table.
+    ///
+    /// Selects [`Fractional`](Self::Fractional) (`Q.3`) on every 8-bit YCbCr
+    /// frame except `4:4:4` frames whose luma quantization table is all `<= 1`
+    /// (Q100 near-lossless tables, including both `cjpeg -quality 100` and
+    /// `zenjpeg` Q100), where [`Libjpeg`](Self::Libjpeg) avoids fractional
+    /// over-rounding. 1-component grayscale, non-YCbCr, 12-bit, and raw
+    /// native-i16 planar reads resolve to [`Libjpeg`](Self::Libjpeg).
+    ///
+    /// Combines additively with [`DeblockMode::Boundary4Tap`] and neural
+    /// artifact [`Restoration`](crate::decoder::Restoration) (both restored
+    /// frames and bypassed high-quality frames share the same resolved IDCT).
+    Auto,
 }
 
 impl IdctMethod {
     /// The method a frame with `num_components` components decodes with:
-    /// 1-component frames never use [`Jpegli`](Self::Jpegli) (#154) — they take
-    /// [`Libjpeg`](Self::Libjpeg), so the gray plane is identical on every
-    /// path; [`LibjpegFast`](Self::LibjpegFast) applies to gray as
-    /// libjpeg-turbo's does. Every consumer of the requested method
+    /// 1-component frames never use [`Jpegli`](Self::Jpegli) (#154),
+    /// [`Fractional`](Self::Fractional), or [`Auto`](Self::Auto) (with no
+    /// chroma upsampling or color matrix, `Q.3` rounded to `u8` would
+    /// double-round) — they take [`Libjpeg`](Self::Libjpeg), so the gray plane
+    /// is identical on every path; [`LibjpegFast`](Self::LibjpegFast) applies
+    /// to gray as libjpeg-turbo's does. Every consumer of the requested method
     /// (`decode()`, the scanline strips, the wave reader) goes through this.
     pub(crate) fn for_components(self, num_components: usize) -> Self {
-        if num_components == 1 && self == IdctMethod::Jpegli {
+        if num_components == 1
+            && matches!(
+                self,
+                IdctMethod::Jpegli | IdctMethod::Fractional | IdctMethod::Auto
+            )
+        {
             IdctMethod::Libjpeg
         } else {
             self
         }
     }
 
-    /// Whether the decode's h2v2 upsampling biases and YCbCr→RGB tables are
-    /// libjpeg-turbo's: [`Libjpeg`](Self::Libjpeg) and
-    /// [`LibjpegFast`](Self::LibjpegFast).
+    /// Resolve [`IdctMethod::Auto`] for a concrete parsed frame from its bit
+    /// precision, color model, `4:4:4` flag, and luma quantization table.
+    /// Non-`Auto` variants normalize through [`Self::for_components`].
+    pub(crate) fn resolve_for_frame(
+        self,
+        precision: u8,
+        num_components: usize,
+        color_model: super::color_model::ColorModel,
+        is_444: bool,
+        luma_quant: Option<&[u16; crate::foundation::consts::DCT_BLOCK_SIZE]>,
+    ) -> Self {
+        if self != Self::Auto {
+            return self.for_components(num_components);
+        }
+        if precision != 8 || color_model != super::color_model::ColorModel::YCbCr {
+            return Self::Libjpeg;
+        }
+        let luma_all_ones = luma_quant.is_some_and(|t| t.iter().all(|&q| q <= 1));
+        if is_444 && luma_all_ones {
+            Self::Libjpeg
+        } else {
+            Self::Fractional
+        }
+    }
+
+    /// Whether the decode uses libjpeg-turbo's fixed `(8, 7)` h2v2 fancy
+    /// upsampling rounding bias: [`Libjpeg`](Self::Libjpeg),
+    /// [`LibjpegFast`](Self::LibjpegFast), [`Fractional`](Self::Fractional),
+    /// and [`Auto`](Self::Auto).
     #[inline]
-    pub(crate) fn is_libjpeg_exact(self) -> bool {
-        matches!(self, IdctMethod::Libjpeg | IdctMethod::LibjpegFast)
+    pub(crate) fn uses_turbo_h2v2_bias(self) -> bool {
+        matches!(
+            self,
+            IdctMethod::Libjpeg
+                | IdctMethod::LibjpegFast
+                | IdctMethod::Fractional
+                | IdctMethod::Auto
+        )
     }
 }
 
@@ -246,23 +316,17 @@ impl IdctMethod {
 /// | Mode | Description | Best for |
 /// |------|-------------|----------|
 /// | `Off` | No deblocking (default) | Fastest, pixel-exact decode |
-/// | `Auto` | Content-aware strategy selection | General use |
+/// | `Auto` | Same as `Boundary4Tap` on every output | General use |
 /// | `Boundary4Tap` | H.264-style pixel-domain filter | All quality levels |
 /// | `Knusperli` | DCT-domain boundary correction | Low quality (Q5-Q30) |
 ///
-/// `Auto` analyzes the JPEG's quantization tables and content characteristics
-/// (photo vs screenshot, encoder family, and quality level) to pick the
-/// optimal deblocking strategy. Screenshots are skipped at Q10+ because
-/// deblocking harms synthetic content.
-///
 /// # Performance and decode paths
 ///
-/// Boundary 4-tap adds ~5-15% decode time and works in streaming mode.
-/// Knusperli adds ~20-40% and forces the buffered coefficient decode path
-/// (no streaming) since it needs raw DCT coefficients. `Auto` and
-/// `AutoStreamable` stay streaming when they select Boundary4Tap; `Auto`
-/// falls back to buffered only when it selects Knusperli (DC quant >= 27,
-/// roughly Q5-Q50).
+/// Boundary 4-tap filters 8-bit output rows as they are converted, so it
+/// works in streaming mode; at 2048x1360 4:2:0 it adds about 1.3 ms, 13-30%
+/// of a sequential 8-bit decode. Knusperli adds ~20-40% and forces the
+/// buffered coefficient decode path (no streaming) since it needs raw DCT
+/// coefficients. `Auto` and `AutoStreamable` stream on 8-bit output.
 ///
 /// # Example
 ///
@@ -279,16 +343,8 @@ pub enum DeblockMode {
     /// No deblocking (default). Fastest, pixel-exact decode output.
     #[default]
     Off,
-    /// Auto-detect: pick the best deblocking strategy based on quality level.
-    ///
-    /// Uses Knusperli (DCT-domain correction) when DC quant ≥ 27 (roughly
-    /// Q5–Q50), Boundary4Tap otherwise.
-    ///
-    /// When used with [`scanline_reader()`](super::DecodeConfig::scanline_reader)
-    /// and the image needs Knusperli, the scanline reader transparently falls
-    /// back to coefficient-based decoding (same as [`decode()`](super::DecodeConfig::decode))
-    /// to produce correct deblocked output. This means `Auto` produces consistent
-    /// output regardless of which decode path you use.
+    /// Equivalent to [`Boundary4Tap`](Self::Boundary4Tap) on every output.
+    /// Request [`Knusperli`](Self::Knusperli) explicitly for DCT-domain correction.
     Auto,
     /// Like [`Auto`](Self::Auto), but only picks strategies that work in streaming
     /// mode. Never falls back to coefficient-based decoding.
@@ -298,8 +354,14 @@ pub enum DeblockMode {
     AutoStreamable,
     /// Always apply H.264-style 4-tap boundary filter.
     ///
-    /// Operates in the pixel domain at 8x8 block boundaries. Effective across
-    /// all quality levels with moderate cost (~5-15% decode time).
+    /// Operates in the pixel domain at the 8x8 block boundaries of the full
+    /// image, using the luma DC quantizer for strength. 8-bit output is
+    /// filtered after colour conversion, on the RGB (or gray) rows, and
+    /// [`decode()`](super::DecodeConfig::decode) and
+    /// [`scanline_reader()`](super::DecodeConfig::scanline_reader) return the
+    /// same rows, cropped or not. f32 output filters each component plane
+    /// before upsampling instead. Effective across all quality levels; see
+    /// [`DeblockMode`] for its cost.
     Boundary4Tap,
     /// Always apply Knusperli DCT-domain correction.
     ///
@@ -713,13 +775,10 @@ impl core::fmt::Display for DecodeWarning {
 ///
 /// # Variants
 ///
-/// | Variant | Type | Transfer | IDCT | Speed |
-/// |---------|------|----------|------|-------|
-/// | `Srgb8` | u8 | sRGB gamma | Clamped integer | Fastest |
-/// | `SrgbF32` | f32 | sRGB gamma | Unclamped integer | ~same |
-/// | `LinearF32` | f32 | Linear light | Unclamped integer + linearize | ~same |
-/// | `SrgbF32Precise` | f32 | sRGB gamma | f32 + Laplacian biases | ~1.5-2x slower |
-/// | `LinearF32Precise` | f32 | Linear light | f32 + Laplacian biases | ~1.5-2x slower |
+/// For 8-bit DCT images, collected float output uses a floating-point IDCT.
+/// The Precise variants additionally apply Laplacian bias to full-resolution
+/// components, except XYB. Linear targets convert sRGB to linear light after
+/// reconstruction. Native-depth integer reconstruction has separate limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum OutputTarget {
@@ -734,36 +793,27 @@ pub enum OutputTarget {
     /// RGB retains the source primaries and transfer function; no range expansion.
     Native16,
 
-    /// f32 sRGB output (gamma-encoded, \[0,1\] nominal) with unclamped integer IDCT.
-    ///
-    /// Same speed as `Srgb8` but preserves ringing outside \[0, 255\] as values
-    /// outside \[0.0, 1.0\]. Useful for high-quality resampling or compositing
-    /// where clamping artifacts would be visible.
+    /// Gamma-encoded sRGB from the f32 IDCT, without Laplacian bias.
+    /// Samples may extend outside the nominal range of 0 to 1.
     SrgbF32,
 
-    /// f32 linear light output (\[0,1\] nominal) with unclamped integer IDCT.
-    ///
-    /// Same as `SrgbF32` but applies sRGB→linear transfer function after
-    /// color conversion. Use for physically-correct blending, compositing,
-    /// or machine learning pipelines that expect linear input.
+    /// Linear-light RGB from the f32 IDCT, without Laplacian bias.
     LinearF32,
 
     /// f32 sRGB output with Laplacian dequantization biases (Price & Rabbani 2000).
     ///
     /// Uses f32 IDCT with per-coefficient biases computed from DCT statistics.
-    /// Produces measurably higher quality reconstruction at the cost of
-    /// ~1.5-2x slower decoding. Closely matches C++ jpegli decoder behavior.
+    /// Bias estimates update every four MCU rows. Their benefit depends on the image.
     SrgbF32Precise,
 
     /// f32 linear light output with Laplacian dequantization biases.
     ///
     /// Combines the quality benefits of `SrgbF32Precise` with linear-light output.
-    /// Best reconstruction quality available.
     LinearF32Precise,
 }
 
 impl OutputTarget {
-    /// Returns `true` if output is f32 (any variant except `Srgb8`).
+    /// Returns `true` if output is f32.
     #[inline]
     #[must_use]
     pub fn is_f32(self) -> bool {
@@ -1058,7 +1108,7 @@ pub(crate) struct ResolvedCrop {
 ///
 /// // f32 sRGB with unclamped IDCT
 /// let result = Decoder::new()
-///     .output_target(OutputTarget::SrgbF32)
+///     .with_output(zenjpeg::decoder::Output::Pixels { format: None, target: zenjpeg::decoder::OutputTarget::SrgbF32 })
 ///     .decode(&jpeg_data, enough::Unstoppable)?;
 /// let pixels: &[f32] = result.pixels_f32().unwrap();
 /// ```
@@ -1073,12 +1123,6 @@ pub struct DecodeConfig {
     pub(crate) gain_map: GainMapHandling,
     /// Chroma upsampling method for subsampled images
     pub(crate) chroma_upsampling: ChromaUpsampling,
-    /// Convert embedded ICC color profile to a target color space.
-    ///
-    /// When `Some(target)`, the decoder applies the embedded ICC profile
-    /// to convert pixel data to the specified color space. When `None`
-    /// (default), no color conversion is performed.
-    pub(crate) correct_color: Option<TargetColorSpace>,
     /// Maximum pixels allowed (for DoS protection).
     /// Default is 120 megapixels (admits common ~108 MP camera photos). Set to 0 for unlimited.
     /// Use `max_pixels()` method to set.
@@ -1109,9 +1153,6 @@ pub struct DecodeConfig {
     ///
     /// Default: `None`.
     pub(crate) decode_transform: Option<LosslessTransform>,
-    /// Force f32 IDCT for symmetric rounding (used internally by dimension-swapping
-    /// transforms, also available for testing).
-    pub(crate) force_f32_idct: bool,
     /// Crop region to decode (skip IDCT for MCU rows outside the crop).
     pub(crate) crop_region: Option<CropRegion>,
     /// Thread control for parallel decode paths.
@@ -1144,22 +1185,20 @@ pub struct DecodeConfig {
     /// See [`crate::foundation::alloc`].
     pub(crate) alloc_pref: zencodec::resources::AllocPreference,
 
-    /// Whether a scanline reader may take the wave-only route (`parallel`,
-    /// nearest-neighbour 4:2:2 / 4:2:0, MCU-row DRI), which keeps decoded RGB
-    /// rows only and so cannot serve luma or f32 reads of a YCbCr frame.
-    /// Internal callers that know they will make such reads clear it
-    /// ([`DecodeConfig::for_plane_reads`]). Always `true` through the public API.
-    pub(crate) wave_only_reader: bool,
+    pub(super) output: Option<super::Output>,
+    pub(crate) rows: super::Rows,
+    pub(super) row_layout: Option<zenpixels::SampleLayout>,
+    #[cfg(feature = "fast-restoration")]
+    pub(crate) restoration: Option<crate::restoration::Restoration>,
 }
 
 impl core::fmt::Debug for DecodeConfig {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("DecodeConfig")
-            .field("output_format", &self.output_format)
+        let mut s = f.debug_struct("DecodeConfig");
+        s.field("output_format", &self.output_format)
             .field("output_target", &self.output_target)
             .field("gain_map", &self.gain_map)
             .field("chroma_upsampling", &self.chroma_upsampling)
-            .field("correct_color", &self.correct_color)
             .field("max_pixels", &self.max_pixels)
             .field("max_memory", &self.max_memory)
             .field("preserve", &self.preserve)
@@ -1172,8 +1211,10 @@ impl core::fmt::Debug for DecodeConfig {
             .field("idct_method", &self.idct_method)
             .field("deblock_mode", &self.deblock_mode)
             .field("alloc_pref", &self.alloc_pref)
-            .field("wave_only_reader", &self.wave_only_reader)
-            .finish()
+            .field("output", &self.output);
+        #[cfg(feature = "fast-restoration")]
+        s.field("restoration", &self.restoration);
+        s.finish()
     }
 }
 
@@ -1184,21 +1225,23 @@ impl Default for DecodeConfig {
             output_target: OutputTarget::default(),
             gain_map: GainMapHandling::default(),
             chroma_upsampling: ChromaUpsampling::default(),
-            correct_color: None,
             max_pixels: DEFAULT_MAX_PIXELS,
             max_memory: DEFAULT_MAX_MEMORY,
             preserve: PreserveConfig::default(),
             strictness: Strictness::default(),
             auto_orient: true,
             decode_transform: None,
-            force_f32_idct: false,
             crop_region: None,
             num_threads: 0,
             parallel_strategy: ParallelStrategy::default(),
             idct_method: None,
             deblock_mode: DeblockMode::default(),
             alloc_pref: zencodec::resources::AllocPreference::CodecDefault,
-            wave_only_reader: true,
+            output: None,
+            rows: super::Rows::Rgb8,
+            row_layout: None,
+            #[cfg(feature = "fast-restoration")]
+            restoration: None,
         }
     }
 }
@@ -1253,7 +1296,7 @@ pub enum OwnedDecodedPixels {
 // DecodeResult — unified output type
 // ============================================================================
 
-/// Unified decode result, replacing `DecodedImage` and `DecodedImageF32`.
+/// Unified decode result for every [`OutputTarget`].
 ///
 /// Contains decoded pixel data in u8, native-range u16, or f32 format depending
 /// on the [`OutputTarget`]. Use [`Self::pixels`] for a typed view, or the
@@ -1269,27 +1312,35 @@ pub struct DecodeResult {
     pub(crate) format: crate::types::PixelFormat,
     output_target: OutputTarget,
     pixels_u8: Option<Vec<u8>>,
-    pixels_f32: Option<Vec<f32>>,
+    pub(super) pixels_f32: Option<Vec<f32>>,
     pixels_u16: Option<Vec<u16>>,
     sample_precision: u8,
     /// Gain map from UltraHDR images. `None` for regular JPEGs or Discard mode.
     pub(crate) gain_map: Option<GainMapResult>,
     pub(crate) extras: Option<DecodedExtras>,
     pub(crate) warnings: Vec<DecodeWarning>,
+    #[cfg(feature = "fast-restoration")]
+    pub(crate) restoration: Option<crate::restoration::Summary>,
+    #[cfg(feature = "smart-restoration")]
+    pub(crate) analysis_offers: Vec<crate::restoration::WindowOffer>,
 }
 
 impl core::fmt::Debug for DecodeResult {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("DecodeResult")
-            .field("width", &self.width)
+        let mut s = f.debug_struct("DecodeResult");
+        s.field("width", &self.width)
             .field("height", &self.height)
             .field("format", &self.format)
             .field("output_target", &self.output_target)
             .field("pixels_u8_len", &self.pixels_u8.as_ref().map(|v| v.len()))
             .field("pixels_f32_len", &self.pixels_f32.as_ref().map(|v| v.len()))
             .field("has_gain_map", &self.gain_map.is_some())
-            .field("has_extras", &self.extras.is_some())
-            .finish()
+            .field("has_extras", &self.extras.is_some());
+        #[cfg(feature = "fast-restoration")]
+        s.field("has_restoration", &self.restoration.is_some());
+        #[cfg(feature = "smart-restoration")]
+        s.field("analysis_offers_len", &self.analysis_offers.len());
+        s.finish()
     }
 }
 
@@ -1316,6 +1367,10 @@ impl DecodeResult {
             gain_map: None,
             extras,
             warnings,
+            #[cfg(feature = "fast-restoration")]
+            restoration: None,
+            #[cfg(feature = "smart-restoration")]
+            analysis_offers: Vec::new(),
         }
     }
 
@@ -1341,6 +1396,10 @@ impl DecodeResult {
             gain_map: None,
             extras,
             warnings,
+            #[cfg(feature = "fast-restoration")]
+            restoration: None,
+            #[cfg(feature = "smart-restoration")]
+            analysis_offers: Vec::new(),
         }
     }
 
@@ -1407,7 +1466,7 @@ impl DecodeResult {
         }
         if let Some(px) = self.pixels_f32.take() {
             // f32 buffers are packed with one element per channel.
-            let ch = self.format.num_channels();
+            let ch = self.format.stored_channels();
             self.pixels_f32 = Some(permute_interleaved(&px, w, h, ch, transform));
         }
         if let Some(px) = self.pixels_u16.take() {
@@ -1415,7 +1474,7 @@ impl DecodeResult {
                 &px,
                 w,
                 h,
-                self.format.num_channels(),
+                self.format.stored_channels(),
                 transform,
             ));
         }
@@ -1437,7 +1496,7 @@ impl DecodeResult {
             self.pixels_u8 = Some(crop_interleaved(&px, w, x, y, new_w, new_h, ch));
         }
         if let Some(px) = self.pixels_f32.take() {
-            let ch = self.format.num_channels();
+            let ch = self.format.stored_channels();
             self.pixels_f32 = Some(crop_interleaved(&px, w, x, y, new_w, new_h, ch));
         }
         if let Some(px) = self.pixels_u16.take() {
@@ -1448,7 +1507,7 @@ impl DecodeResult {
                 y,
                 new_w,
                 new_h,
-                self.format.num_channels(),
+                self.format.stored_channels(),
             ));
         }
         self.width = new_w as u32;
@@ -1567,11 +1626,7 @@ impl DecodeResult {
     /// For u8: bytes per row. For u16/f32: samples per row.
     #[must_use]
     pub fn stride(&self) -> usize {
-        if self.output_target.is_f32() {
-            self.width as usize * self.format.num_channels()
-        } else {
-            self.width as usize * self.bytes_per_pixel()
-        }
+        self.width as usize * self.format.stored_channels()
     }
 
     /// Access preserved extras (metadata and secondary images).
@@ -1608,6 +1663,38 @@ impl DecodeResult {
     #[must_use]
     pub fn has_warnings(&self) -> bool {
         !self.warnings.is_empty()
+    }
+
+    /// Summary from `zensr` neural artifact restoration, when enabled on the
+    /// decoder for this frame.
+    #[cfg(feature = "fast-restoration")]
+    #[must_use]
+    pub fn restoration(&self) -> Option<&crate::restoration::Summary> {
+        self.restoration.as_ref()
+    }
+
+    /// `zenanalyze-api` analysis offers computed during
+    /// [`Restoration::smart`](crate::restoration::Restoration::smart), retained
+    /// for downstream consumers such as `zensally`, content classifiers, or
+    /// encoder pickers.
+    ///
+    /// Offers are computed over the pre-restoration plain decoded RGB8 pixels in
+    /// the coded upright JPEG frame (before any EXIF orientation transform or crop).
+    /// Window `0` is always the center window (the whole image when
+    /// `width <= 512 && height <= 512`). Empty when smart routing did not run or
+    /// when all windows were satisfied by caller-supplied offers.
+    #[cfg(feature = "smart-restoration")]
+    #[must_use]
+    pub fn analysis_offers(&self) -> &[crate::restoration::WindowOffer] {
+        &self.analysis_offers
+    }
+
+    /// Move out any `zenanalyze-api` analysis offers computed during smart
+    /// routing without cloning.
+    #[cfg(feature = "smart-restoration")]
+    #[must_use]
+    pub fn take_analysis_offers(&mut self) -> Vec<crate::restoration::WindowOffer> {
+        core::mem::take(&mut self.analysis_offers)
     }
 
     /// Converts f32 pixel data to 16-bit integer format.
@@ -1823,6 +1910,10 @@ pub struct JpegInfo {
     pub(crate) has_icc_profile: bool,
     /// Whether the ICC profile is an XYB profile
     pub(crate) is_xyb: bool,
+    /// Whether `PathPlan::strip()` admits this frame on `ScanlineReader`'s
+    /// strip/coefficient float reconstruction path.
+    #[cfg(feature = "zencodec")]
+    pub(crate) strip_capable: bool,
     /// ICC color profile (if embedded). Extracted during header parsing.
     pub(crate) icc_profile: Option<Vec<u8>>,
     /// EXIF metadata (raw bytes for external parsing). Extracted during header parsing.
@@ -1880,6 +1971,12 @@ impl JpegInfo {
     #[must_use]
     pub fn is_xyb(&self) -> bool {
         self.is_xyb
+    }
+
+    /// Whether the embedded ICC profile is zenjpeg's sRGB QYbr profile.
+    #[must_use]
+    pub fn is_qybr(&self) -> bool {
+        self.color_space == crate::types::ColorSpace::QYbr
     }
 
     /// Embedded ICC color profile bytes, if present and retained.
@@ -1994,12 +2091,55 @@ mod tests {
         let crop = CropRegion::pixels(600, 0, 100, 100);
         assert!(crop.resolve(640, 480, 16).is_err());
     }
+
+    #[test]
+    fn idct_method_auto_resolve_for_frame_edge_cases() {
+        use super::super::color_model::ColorModel;
+        let ones = [1u16; crate::foundation::consts::DCT_BLOCK_SIZE];
+        let mut mixed = ones;
+        mixed[63] = 2;
+
+        // Non-8-bit (12-bit) -> Libjpeg
+        assert_eq!(
+            IdctMethod::Auto.resolve_for_frame(12, 3, ColorModel::YCbCr, false, Some(&ones)),
+            IdctMethod::Libjpeg
+        );
+        // Non-YCbCr -> Libjpeg
+        assert_eq!(
+            IdctMethod::Auto.resolve_for_frame(8, 3, ColorModel::Rgb, false, Some(&ones)),
+            IdctMethod::Libjpeg
+        );
+        // 4:4:4 all-1s luma -> Libjpeg
+        assert_eq!(
+            IdctMethod::Auto.resolve_for_frame(8, 3, ColorModel::YCbCr, true, Some(&ones)),
+            IdctMethod::Libjpeg
+        );
+        // 4:4:4 missing luma table -> Fractional
+        assert_eq!(
+            IdctMethod::Auto.resolve_for_frame(8, 3, ColorModel::YCbCr, true, None),
+            IdctMethod::Fractional
+        );
+        // 4:4:4 luma with any q > 1 -> Fractional
+        assert_eq!(
+            IdctMethod::Auto.resolve_for_frame(8, 3, ColorModel::YCbCr, true, Some(&mixed)),
+            IdctMethod::Fractional
+        );
+        // Subsampled all-1s (4:2:0 Q100) -> Fractional
+        assert_eq!(
+            IdctMethod::Auto.resolve_for_frame(8, 3, ColorModel::YCbCr, false, Some(&ones)),
+            IdctMethod::Fractional
+        );
+        assert!(IdctMethod::Auto.uses_turbo_h2v2_bias());
+        assert_eq!(IdctMethod::Auto.for_components(1), IdctMethod::Libjpeg);
+        assert_eq!(IdctMethod::Auto.for_components(3), IdctMethod::Auto);
+    }
 }
 
 #[cfg(test)]
 mod native_result_guards {
     use super::*;
     #[test]
+    #[cfg(panic = "unwind")]
     fn absent_pixels_are_an_internal_error() {
         let mut result = DecodeResult::new_u8(
             0,

@@ -10,6 +10,9 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Abort stalled git transfers (under 1 kB/s for a minute) so retries run.
+  GIT_HTTP_LOW_SPEED_LIMIT: 1000
+  GIT_HTTP_LOW_SPEED_TIME: 60
 
 # Superseded runs only waste runner queue — particularly the macOS
 # jobs, which wait on GitHub's scarcest pool. Only the newest
@@ -52,9 +55,9 @@ jobs:
         shell: bash
         run: |
           cd ..
-          git clone --depth 1 https://github.com/imazen/zencodec.git
-          git clone --depth 1 https://github.com/imazen/zenpng.git
-          git clone --depth 1 https://github.com/imazen/zenflate.git
+          git clone --depth 1 https://github.com/imazen/zencodec.git || { sleep 15; git clone --depth 1 https://github.com/imazen/zencodec.git; }
+          git clone --depth 1 https://github.com/imazen/zenpng.git || { sleep 15; git clone --depth 1 https://github.com/imazen/zenpng.git; }
+          git clone --depth 1 https://github.com/imazen/zenflate.git || { sleep 15; git clone --depth 1 https://github.com/imazen/zenflate.git; }
 
       - name: Strip non-CI workspace members and deps
         shell: bash
@@ -63,12 +66,9 @@ jobs:
             -e '/"internal\/jpegli-internals-sys"/d' \
             -e '/"zjpeg"/d' \
             Cargo.toml > Cargo.toml.ci && mv Cargo.toml.ci Cargo.toml
-          sed -e '/^zenresize/d' Cargo.toml > Cargo.toml.ci && mv Cargo.toml.ci Cargo.toml
           sed \
             -e '/jpegli-internals-sys/d' \
-            -e '/zenresize.*workspace/d' \
             -e '/zennode.*path/d' \
-            -e 's/^layout = .*/layout = []/' \
             -e 's/^zennode = .*/zennode = []/' \
             -e 's/, features = \["cjpegli-ffi"\]//' \
             zenjpeg/Cargo.toml > zenjpeg/Cargo.toml.ci && mv zenjpeg/Cargo.toml.ci zenjpeg/Cargo.toml
@@ -95,8 +95,8 @@ jobs:
         run: |
           git ls-files -z -- zenjpeg/src/ | xargs -0 sha256sum > coverage-source.sha256
           cargo llvm-cov clean --workspace
-          timeout --kill-after=15s 20m cargo llvm-cov --branch --no-report -p zenjpeg --lib --features "parallel,moxcms,ultrahdr,zencodec,controlled-decode,inventory,__test-utils,boundary-rd,__expert"
-          timeout --kill-after=15s 55m cargo llvm-cov --branch --no-report -p zenjpeg --tests --features "parallel,moxcms,ultrahdr,zencodec,controlled-decode,inventory,__test-utils,boundary-rd,__expert" -- --skip ignored 2>&1 | tee "$RUNNER_TEMP/jpeg-coverage-tests.log"
+          timeout --kill-after=15s 20m cargo llvm-cov --branch --no-report -p zenjpeg --lib --features "parallel,ultrahdr,layout,zencodec,controlled-decode,inventory,recompress,fast-restoration,smart-restoration,__test-utils,__boundary-rd,__expert"
+          timeout --kill-after=15s 55m cargo llvm-cov --branch --no-report -p zenjpeg --tests --features "parallel,ultrahdr,layout,zencodec,controlled-decode,inventory,recompress,fast-restoration,smart-restoration,__test-utils,__boundary-rd,__expert" -- --skip ignored 2>&1 | tee "$RUNNER_TEMP/jpeg-coverage-tests.log"
           timeout --kill-after=15s 10m python3 scripts/residual-allocation-coverage.py run "$RUNNER_TEMP/jpeg-coverage-tests.log" "$RUNNER_TEMP/jpeg-residual-coverage.json"
           timeout --kill-after=15s 5m cargo llvm-cov --branch --no-report -p zenjpeg --lib --features inventory -- codec::incremental::native_byte_schedule_tests::native_gray_rows_can_finish_before_split_eoi
           timeout --kill-after=15s 20m cargo llvm-cov --branch --no-report -p zenjpeg --features inventory --test native_precision -- --ignored
@@ -170,9 +170,9 @@ jobs:
         shell: bash
         run: |
           cd ..
-          git clone --depth 1 https://github.com/imazen/zencodec.git
-          git clone --depth 1 https://github.com/imazen/zenpng.git
-          git clone --depth 1 https://github.com/imazen/zenflate.git
+          git clone --depth 1 https://github.com/imazen/zencodec.git || { sleep 15; git clone --depth 1 https://github.com/imazen/zencodec.git; }
+          git clone --depth 1 https://github.com/imazen/zenpng.git || { sleep 15; git clone --depth 1 https://github.com/imazen/zenpng.git; }
+          git clone --depth 1 https://github.com/imazen/zenflate.git || { sleep 15; git clone --depth 1 https://github.com/imazen/zenflate.git; }
 
       - name: Strip non-CI workspace members and deps
         shell: bash
@@ -200,7 +200,7 @@ jobs:
           # codec_coverage is now a module inside the `bundled` test binary
           # (see bundle PR #69). Filter by the `codec_coverage::` prefix so
           # only that module's 62 tests run.
-          timeout --kill-after=15s 20m cargo llvm-cov --no-report -p zenjpeg --test bundled --features "parallel,moxcms,ultrahdr,zencodec,inventory,__test-utils" -- codec_coverage::
+          timeout --kill-after=15s 20m cargo llvm-cov --no-report -p zenjpeg --test bundled --features "parallel,ultrahdr,zencodec,inventory,__test-utils" -- codec_coverage::
           cargo llvm-cov report --json --output-path codec-coverage.json
 
       - name: Check encode/decode coverage

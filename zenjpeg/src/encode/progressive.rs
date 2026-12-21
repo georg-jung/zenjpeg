@@ -101,8 +101,17 @@ pub(crate) fn tokenize_progressive_scans(
     context_config: &ContextConfig,
     restart_interval: u16,
     parallel: bool,
+    count_only: bool,
 ) -> Result<ProgressiveTokenBuffer> {
-    let mut token_buffer = ProgressiveTokenBuffer::new(num_components, context_config.num_contexts);
+    let buffer = || {
+        let contexts = context_config.num_contexts;
+        if count_only {
+            ProgressiveTokenBuffer::counting(num_components, contexts)
+        } else {
+            ProgressiveTokenBuffer::new(num_components, contexts)
+        }
+    };
+    let mut token_buffer = buffer();
 
     #[cfg(feature = "parallel")]
     if parallel && scans.len() > 1 {
@@ -111,8 +120,7 @@ pub(crate) fn tokenize_progressive_scans(
             .par_iter()
             .enumerate()
             .map(|(scan_idx, scan)| {
-                let mut local =
-                    ProgressiveTokenBuffer::new(num_components, context_config.num_contexts);
+                let mut local = buffer();
                 tokenize_single_scan(
                     &mut local,
                     scan_idx,
@@ -301,9 +309,13 @@ impl ComputedConfig {
         let num_components = if is_color { 3 } else { 1 };
         let mut scans = Vec::new();
 
-        // For XYB mode, always use non-interleaved DC scans (matches C++ jpegli)
-        // For 4:4:4 YCbCr subsampling, DC can be interleaved
-        let dc_interleaved = !self.use_xyb && matches!(self.subsampling, Subsampling::S444);
+        // For XYB mode and QYbr ByQuarter, use non-interleaved DC scans (different
+        // component block counts in ByQuarter; XYB matches C++ jpegli).
+        // For 4:4:4 YCbCr and QYbr Full, DC can be interleaved.
+        let dc_interleaved = !self.use_xyb
+            && !(self.use_qybr
+                && self.qybr_subsampling == super::encoder_types::QYbrSubsampling::ByQuarter)
+            && matches!(self.subsampling, Subsampling::S444);
 
         // DC first scan
         if dc_interleaved && is_color {
@@ -540,13 +552,17 @@ impl ComputedConfig {
             // The frequency estimator can't accurately compare scripts with
             // different numbers of scans (Huffman clustering effects), so we
             // use actual encoding for the final selection.
-            let interleave_dc_444 = is_color && matches!(self.subsampling, Subsampling::S444);
+            let is_qybr_quarter = self.use_qybr
+                && self.qybr_subsampling == super::encoder_types::QYbrSubsampling::ByQuarter;
+            let interleave_dc_444 =
+                is_color && !is_qybr_quarter && matches!(self.subsampling, Subsampling::S444);
             let mut candidates = super::scan_optimize::generate_candidate_scripts(
                 y_blocks,
                 cb_blocks,
                 cr_blocks,
                 num_components as u8,
                 interleave_dc_444,
+                !is_qybr_quarter,
                 #[cfg(feature = "parallel")]
                 self.parallel,
             )?;
@@ -672,6 +688,7 @@ impl ComputedConfig {
             &context_config,
             self.restart_interval,
             use_parallel,
+            false,
         )?;
 
         // ========== GENERATE OPTIMIZED TABLES ==========
@@ -693,6 +710,13 @@ impl ComputedConfig {
             self.write_icc_profile(output, &XYB_ICC_PROFILE)?;
             self.write_quant_tables_xyb(output, y_quant, cb_quant, cr_quant)?;
             self.write_frame_header_xyb_progressive(output)?;
+        } else if self.use_qybr {
+            // QYbr mode: SOI, APP14 transform=0, QYbr ICC profile, 3 DQTs, SOF2 ('R','G','B')
+            self.write_header_xyb(output)?;
+            self.write_app14_adobe(output, 0)?;
+            self.write_icc_profile(output, self.qybr_icc_bytes())?;
+            self.write_quant_tables_xyb(output, y_quant, cb_quant, cr_quant)?;
+            self.write_frame_header_qybr_ex(output, false)?;
         } else if self.use_rgb {
             // RGB passthrough (issue #185): Adobe APP14 transform=0, one
             // shared quant table, component IDs 'R','G','B'. No ICC — the

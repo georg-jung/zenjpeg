@@ -19,7 +19,7 @@
 //!
 //! fn decode_f32(data: &[u8]) -> Result<Vec<f32>> {
 //!     let result = Decoder::new()
-//!         .output_target(OutputTarget::SrgbF32)
+//!         .with_output(zenjpeg::decoder::Output::Pixels { format: None, target: OutputTarget::SrgbF32 })
 //!         .decode(data, enough::Unstoppable)?;
 //!     Ok(result.into_pixels_f32().unwrap())
 //! }
@@ -68,11 +68,13 @@ pub use crate::error::ErrorKind;
 pub use crate::decode::{
     ChromaUpsampling, Cmyk16, CoefficientComparison, ComponentCoefficients, CropRegion,
     DeblockMode, DecodeConfig, DecodePool, DecodeRequest, DecodeResult, DecodeWarning,
-    DecodedCoefficients, DecodedImage, DecodedImageF32, DecodedPixels, DecodedYCbCr, Decoder,
-    GainMapHandling, GainMapResult, IdctMethod, JbrdMetadata, JbrdScanInfo, JpegInfo,
-    OrientationHint, OutputTarget, OwnedDecodedPixels, ParallelStrategy, RowSlice, RowSliceF32,
-    ScanlineInfo, ScanlineReader, Strictness,
+    DecodedCoefficients, DecodedPixels, DecodedYCbCr, Decoder, Dequantization, GainMapHandling,
+    GainMapResult, IdctMethod, JbrdMetadata, JbrdScanInfo, JpegInfo, OrientationHint, Output,
+    OutputTarget, OwnedDecodedPixels, ParallelStrategy, Reconstruction, RowSlice, RowSliceF32,
+    Rows, ScanlineInfo, ScanlineReader, Strictness,
 };
+#[cfg(feature = "fast-restoration")]
+pub use crate::restoration::Restoration;
 
 // === Metadata preservation types ===
 pub use crate::decode::{
@@ -92,9 +94,6 @@ pub use crate::types::{ColorSpace, Dimensions, JpegMode, Limits, PixelFormat, Su
 pub use crate::encode::encoder_types::PixelLayout;
 
 // === ICC profile support ===
-pub use crate::color::icc::TargetColorSpace;
 // `extract_icc_profile` only scans APP2 `ICC_PROFILE` markers and returns the raw
-// bytes — it does no color management, so it is NOT gated behind `moxcms`. Gating
-// it forced consumers that just need the source profile (e.g. transcoders) to pull
-// the whole CMS.
+// bytes; zenjpeg does no colour management.
 pub use crate::color::icc::extract_icc_profile;

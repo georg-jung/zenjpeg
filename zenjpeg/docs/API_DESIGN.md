@@ -1,5 +1,7 @@
 # JpegEncoder API Design
 
+For the proposed 0.10 pixel contracts and measured row costs, see [JPEG pixels in 0.10](../../docs/PIXEL_API_010.md).
+
 > **Historical.** This document describes the v0.4 API (`JpegEncoder::new()`, `StreamingEncoderBuilder`). The current API uses `EncoderConfig`/`EncodeRequest`/`RgbEncoder`. See README.md for current API.
 
 ## Current API Surface (v0.4)
@@ -17,9 +19,9 @@ JpegEncoder::new(width: u32, height: u32) -> StreamingEncoderBuilder
 .subsampling(Subsampling)        // S444, S422, S420, S440
 .pixel_format(PixelFormat)       // Rgb, Rgba, Gray, Rgb16, etc.
 .mode(JpegMode)                  // Baseline, Progressive
-.optimize_huffman(bool)          // Two-pass Huffman optimization
+.huffman(bool)          // Two-pass Huffman optimization
 .chroma_downsampling(ChromaDownsampling)  // Box, GammaAwareIterative
-.sharp_yuv(bool)                 // Alias for GammaAwareIterative
+.downsampling_method(method)
 .restart_interval(u16)           // MCUs between restart markers
 .custom_quant_matrices(CustomQuantMatrices)  // Custom quant tables
 .use_xyb(bool)                   // XYB color space mode
@@ -224,7 +226,7 @@ let config = Arc::new(
         .quality(85)
         .subsampling(Subsampling::S420)
         .progressive(true)
-        .optimize_huffman(true)
+        .huffman(true)
         .clone()
 );
 
