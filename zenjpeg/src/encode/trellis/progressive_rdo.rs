@@ -1924,6 +1924,34 @@ fn estimate_eob_costs(
 // AC Trellis: Sequential & Exact Progressive Bitplane Viterbi DP
 // ============================================================================
 
+/// Per natural-order position, the smallest raw magnitude that does not round
+/// to zero: `(x + 4q) / 8q > 0`. DC gets a value no `i16` reaches.
+fn ac_round_thresholds(qvals_natural: &[u16; DCT_BLOCK_SIZE]) -> [u16; DCT_BLOCK_SIZE] {
+    let mut thresholds = qvals_natural.map(|q| q.saturating_mul(4));
+    thresholds[0] = u16::MAX;
+    thresholds
+}
+
+/// Whether every AC coefficient rounds to zero. The trellis DPs only choose
+/// among values up to the rounded one, so such a block keeps just its DC.
+#[inline]
+fn ac_rounds_to_zero(raw: &[i16; DCT_BLOCK_SIZE], thresholds: &[u16; DCT_BLOCK_SIZE]) -> bool {
+    let mut any = false;
+    for (c, &t) in raw.iter().zip(thresholds) {
+        any |= c.unsigned_abs() >= t;
+    }
+    !any
+}
+
+/// The DC coefficient of a block, rounded and clamped to the frame's limit.
+#[inline]
+fn round_dc(raw_dc: i16, quant: u16, max_dc_val: i32) -> i16 {
+    let x = i32::from(raw_dc).abs();
+    let sign = if raw_dc < 0 { -1i16 } else { 1i16 };
+    let q = 8 * i32::from(quant);
+    (((x + q / 2) / q).min(max_dc_val) as i16) * sign
+}
+
 #[inline]
 fn raw_i16_to_i32(raw: &[i16; DCT_BLOCK_SIZE]) -> [i32; DCT_BLOCK_SIZE] {
     let mut src = [0i32; DCT_BLOCK_SIZE];
@@ -2004,20 +2032,21 @@ fn quantize_plane_sequential_trellis(
 ) {
     let eob_len = ac_table.get_code_length(0x00).max(1) as f32;
     let lambda_params = BlockLambdaParams::new(config, base_mode);
+    let thresholds = ac_round_thresholds(qvals_natural);
 
     let quant_one =
         |(idx, (raw, dst)): (usize, (&[i16; DCT_BLOCK_SIZE], &mut [i16; DCT_BLOCK_SIZE]))| {
+            let dc = round_dc(raw[0], qvals_natural[0], max_dc_val);
+            if ac_rounds_to_zero(raw, &thresholds) {
+                *dst = [0; DCT_BLOCK_SIZE];
+                dst[0] = dc;
+                return;
+            }
             let mult = lambda_map.and_then(|m| m.get(idx).copied()).unwrap_or(1.0);
             let src = raw_i16_to_i32(raw);
             let lambda = lambda_params.compute(&src, mult);
             let mut natural = [0i16; DCT_BLOCK_SIZE];
-            {
-                let x = src[0].abs();
-                let sign = if src[0] < 0 { -1i16 } else { 1i16 };
-                let q = 8 * qvals_natural[0] as i32;
-                let qval = ((x + q / 2) / q).min(max_dc_val);
-                natural[0] = (qval as i16) * sign;
-            }
+            natural[0] = dc;
             trellis_band_al0(
                 &src,
                 &mut natural,
@@ -2285,22 +2314,22 @@ fn quantize_plane_progressive_trellis(
     }
     let has_sa = model.first_scans.iter().any(|s| s.al > 0) || !model.refine_scans.is_empty();
     let lambda_params = BlockLambdaParams::new(config, base_mode);
+    let thresholds = ac_round_thresholds(qvals_natural);
 
     let quant_one =
         |(idx, (raw, dst)): (usize, (&[i16; DCT_BLOCK_SIZE], &mut [i16; DCT_BLOCK_SIZE]))| {
+            let dc = round_dc(raw[0], qvals_natural[0], max_dc_val);
+            if ac_rounds_to_zero(raw, &thresholds) {
+                *dst = [0; DCT_BLOCK_SIZE];
+                dst[0] = dc;
+                return;
+            }
             let mult = lambda_map.and_then(|m| m.get(idx).copied()).unwrap_or(1.0);
             let src = raw_i16_to_i32(raw);
             let lambda = lambda_params.compute(&src, mult);
             let mut natural = [0i16; DCT_BLOCK_SIZE];
 
-            // DC rounding
-            {
-                let x = src[0].abs();
-                let sign = if src[0] < 0 { -1i16 } else { 1i16 };
-                let q = 8 * qvals_natural[0] as i32;
-                let qval = ((x + q / 2) / q).min(max_dc_val);
-                natural[0] = (qval as i16) * sign;
-            }
+            natural[0] = dc;
 
             // Precompute per-position arrays once when any SA scan is present.
             // Positions with qv == 0 never query qs/ws/x_abs/signs in best_below or SA DP.
@@ -2324,8 +2353,9 @@ fn quantize_plane_progressive_trellis(
                     let w = lambda * lambda_tbl[z];
                     p.d0[i] = (x as f32).powi(2) * w;
                     let q = 8 * qvals_natural[z] as i32;
-                    let qv = ((x + q / 2) / q).min(1023);
-                    if qv > 0 {
+                    // Most quotients are zero: divide only the others.
+                    if x >= q / 2 {
+                        let qv = ((x + q / 2) / q).min(1023);
                         p.x_abs[i] = x;
                         p.signs[i] = if s < 0 { -1 } else { 1 };
                         p.qs[i] = q;
@@ -2752,6 +2782,26 @@ fn run_dc_trellis_plane(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ac_rounds_to_zero_matches_the_rounded_quotients() {
+        for q in [1u16, 2, 3, 17, 255, 4095, 4096, 16383, 16384, u16::MAX] {
+            let thresholds = ac_round_thresholds(&[q; DCT_BLOCK_SIZE]);
+            let half = 4 * i32::from(q);
+            for x in [0, 1, half - 1, half, half + 1, 32767, 32768] {
+                for x in [x, -x] {
+                    let Ok(x) = i16::try_from(x) else { continue };
+                    let zero = (i32::from(x).abs() + half) / (2 * half) == 0;
+                    for pos in [1, 8, 63] {
+                        let mut raw = [0i16; DCT_BLOCK_SIZE];
+                        raw[0] = i16::MIN; // DC does not count
+                        raw[pos] = x;
+                        assert_eq!(ac_rounds_to_zero(&raw, &thresholds), zero, "{x} / 8*{q}");
+                    }
+                }
+            }
+        }
+    }
     use crate::encode::encoder_config::EncoderConfig;
     use crate::encode::encoder_types::{
         ChromaSubsampling, OptimizationPreset, PixelLayout, ProgressiveScanMode, XybSubsampling,
