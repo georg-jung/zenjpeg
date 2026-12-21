@@ -97,6 +97,9 @@ pub(super) struct StripProcessor {
     pub chroma_upsampling: ChromaUpsampling,
     pub idct_method: IdctMethod,
     pub output_target: OutputTarget,
+    pub unclamped_idct: bool,
+    /// True when IDCT writes `Q.3` centered `i16` (`[-2047, 2047]`) — `QYbr` or `IdctMethod::Fractional`.
+    pub q3_centered: bool,
     pub precision: u8,
 }
 
@@ -136,6 +139,8 @@ impl StripProcessor {
             chroma_upsampling: ChromaUpsampling::default(),
             idct_method: IdctMethod::default(),
             output_target: OutputTarget::default(),
+            unclamped_idct: false,
+            q3_centered: false,
             precision: 8,
         }
     }
@@ -348,6 +353,8 @@ impl StripProcessor {
             chroma_upsampling,
             idct_method: idct_method.for_components(num_components as usize),
             output_target,
+            unclamped_idct: output_target.needs_unclamped_idct(),
+            q3_centered: false,
             precision: 8,
         })
     }
@@ -411,11 +418,11 @@ impl StripProcessor {
             super::idct_int::idct_libjpeg_precision::<12>(&self.dequant_buf, strip, stride);
             return;
         }
-        let unclamped = self.output_target.needs_unclamped_idct();
+        let unclamped = self.unclamped_idct;
         // Gray-normalized in `new` (`IdctMethod::for_components`, #154).
         let method = self.idct_method;
 
-        if method == IdctMethod::LibjpegFast {
+        if !self.q3_centered && method == IdctMethod::LibjpegFast {
             // JDCT_IFAST: one fused dequantize + IDCT for every block and output
             // target (libjpeg-turbo has no unclamped fast-integer kernel).
             let mult = super::idct_int::ifast_multipliers(quant);
@@ -427,15 +434,20 @@ impl StripProcessor {
         } else {
             dequantize_unzigzag_i32_into_partial(coeffs, quant, &mut self.dequant_buf, coeff_count);
         }
+        if self.q3_centered {
+            // `q3_centered` is only enabled for clamped 8-bit YCbCr decodes.
+            super::idct_int::idct_int_tiered_q3(&mut self.dequant_buf, strip, stride, coeff_count);
+            return;
+        }
         match (unclamped, method) {
             (_, IdctMethod::LibjpegFast) => unreachable!("handled above"),
-            (false, IdctMethod::Libjpeg) => {
+            (false, IdctMethod::Libjpeg | IdctMethod::Fractional | IdctMethod::Auto) => {
                 idct_int_tiered_libjpeg(&mut self.dequant_buf, strip, stride, coeff_count);
             }
             (false, IdctMethod::Jpegli) => {
                 idct_int_tiered(&mut self.dequant_buf, strip, stride, coeff_count);
             }
-            (true, IdctMethod::Libjpeg) => {
+            (true, IdctMethod::Libjpeg | IdctMethod::Fractional | IdctMethod::Auto) => {
                 idct_int_tiered_libjpeg_unclamped(
                     &mut self.dequant_buf,
                     strip,
@@ -677,14 +689,18 @@ impl StripProcessor {
             // IdctMethod::Libjpeg selects turbo's fixed rounding bias so the
             // whole decode is libjpeg-turbo-exact (see H2v2Bias).
             ChromaUpsampling::Triangle => match self.idct_method {
-                super::IdctMethod::Libjpeg | super::IdctMethod::LibjpegFast
+                super::IdctMethod::Libjpeg
+                | super::IdctMethod::LibjpegFast
+                | super::IdctMethod::Fractional
+                | super::IdctMethod::Auto
                     if crate::decode::precision::is_12_bit(self.precision) =>
                 {
                     super::upsample::upsample_h2v2_12bit
                 }
-                super::IdctMethod::Libjpeg | super::IdctMethod::LibjpegFast => {
-                    upsample_h2v2_i16_libjpeg_strided_turbo
-                }
+                super::IdctMethod::Libjpeg
+                | super::IdctMethod::LibjpegFast
+                | super::IdctMethod::Fractional
+                | super::IdctMethod::Auto => upsample_h2v2_i16_libjpeg_strided_turbo,
                 _ => upsample_h2v2_i16_libjpeg_strided,
             },
             ChromaUpsampling::NearestNeighbor => upsample_h2v2_i16_nearest_strided,

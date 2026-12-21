@@ -73,7 +73,7 @@ struct Overrides {
     /// From `from_preset`: replaces the effort-derived preset.
     preset: Option<crate::encode::encoder_types::OptimizationPreset>,
     /// From `with_progressive`.
-    progressive: Option<bool>,
+    progressive: Option<crate::encode::encoder_types::ProgressiveScanMode>,
     /// From `with_huffman`.
     huffman: Option<crate::encode::encoder_types::HuffmanStrategy>,
     /// From `EncoderConfig::with_prefer_streaming`: fixed tables and a
@@ -162,11 +162,17 @@ impl JpegEncoderConfig {
         })
     }
 
-    /// Enable progressive JPEG encoding. Overrides the scan mode the
-    /// effort level would choose.
-    pub fn with_progressive(mut self, enable: bool) -> Self {
-        self.inner = self.inner.progressive(enable);
-        self.overrides.progressive = Some(enable);
+    /// Choose a scan mode, overriding the effort level's choice.
+    ///
+    /// Accepts a bool for baseline or progressive encoding, or a specific
+    /// [scan mode](crate::encoder::ProgressiveScanMode).
+    pub fn with_progressive(
+        mut self,
+        mode: impl Into<crate::encode::encoder_types::ProgressiveScanMode>,
+    ) -> Self {
+        let mode = mode.into();
+        self.inner = self.inner.progressive(mode);
+        self.overrides.progressive = Some(mode);
         self
     }
 
@@ -193,9 +199,9 @@ impl JpegEncoderConfig {
         self
     }
 
-    /// Enable SharpYUV chroma downsampling (better edges, slower).
-    pub fn with_sharp_yuv(mut self, enable: bool) -> Self {
-        self.inner = self.inner.sharp_yuv(enable);
+    /// Choose how to downsample chroma before encoding.
+    pub fn with_downsampling_method(mut self, method: crate::encoder::DownsamplingMethod) -> Self {
+        self.inner = self.inner.downsampling_method(method);
         self
     }
 
@@ -308,7 +314,7 @@ impl JpegEncoderConfig {
         let scan = if self.overrides.native_config {
             None
         } else {
-            self.overrides.progressive.map(Into::into)
+            self.overrides.progressive
         };
         if let Some(mode) = custom.scan_mode().or(scan) {
             cfg = cfg.progressive(mode);
@@ -1839,12 +1845,13 @@ impl JpegEncoder {
         if matches!(
             self.effective_config.color_mode,
             crate::encode::encoder_types::ColorMode::Xyb { .. }
+                | crate::encode::encoder_types::ColorMode::QYbr { .. }
         ) && (!is_default_meaning(stored.parts(), gray)
             || metadata.is_some_and(|m| !is_default_meaning(m, gray)))
         {
-            // XYB converts from sRGB primaries and writes its own profile.
+            // XYB and QYbr convert from sRGB primaries and write their own profile.
             return Err(Error::icc_error(
-                "XYB encoding assumes sRGB primaries; convert these pixels first".into(),
+                "XYB/QYbr encoding assumes sRGB primaries; convert these pixels first".into(),
             ));
         }
         let Some(metadata) = metadata else {
@@ -1932,9 +1939,10 @@ impl JpegEncoder {
             if matches!(
                 config.color_mode,
                 crate::encode::encoder_types::ColorMode::Xyb { .. }
+                    | crate::encode::encoder_types::ColorMode::QYbr { .. }
             ) {
                 return Err(Error::encode_policy_rejected(
-                    "XYB cannot retain the supplied ICC verbatim",
+                    "XYB/QYbr cannot retain the supplied ICC verbatim",
                 ));
             }
         }
@@ -2568,6 +2576,25 @@ mod tests {
     }
 
     #[test]
+    fn explicit_scan_mode_survives_effort_selection() {
+        use crate::encoder::ProgressiveScanMode;
+        let cfg = JpegEncoderConfig::new().with_progressive(ProgressiveScanMode::Smallest);
+        assert_eq!(
+            cfg.effective_config(None).get_scan_mode(),
+            ProgressiveScanMode::Smallest
+        );
+        for enable in [true, false] {
+            assert_eq!(
+                cfg.clone()
+                    .with_progressive(enable)
+                    .effective_config(None)
+                    .get_scan_mode(),
+                ProgressiveScanMode::from(enable)
+            );
+        }
+    }
+
+    #[test]
     fn row_encoder_rejects_mismatched_width_and_format() {
         use zencodec::encode::RowEncoder as _;
         let decl = zencodec::encode::EncodeDeclaration::new(4, 4, PixelFormat::RGB8_SRGB);
@@ -2941,5 +2968,26 @@ mod encoder_invariant_tests {
         stream_enc.push_rows(banded.as_view()).unwrap();
         let banded_out = stream_enc.finish().unwrap();
         assert!(!banded_out.data().is_empty());
+
+        // QYbr rejects non-sRGB primaries and verbatim ICC retention in zencodec.
+        let mut qcfg = JpegEncoderConfig::new();
+        *qcfg.inner_mut() = EncoderConfig::qybr(85.0, crate::encoder::QYbrSubsampling::ByQuarter);
+        let p3_fmt = zenpixels::PixelFormat::new(
+            zenpixels::SampleLayout::RGB8,
+            zenpixels::ColorSpace::DISPLAY_P3,
+        )
+        .unwrap();
+        let p3_buf = zenpixels::PixelBuf::new(16, 16, p3_fmt).unwrap();
+        assert!(qcfg.clone().encode(p3_buf.as_view()).is_err());
+
+        let fake_icc: alloc::sync::Arc<[u8]> = alloc::sync::Arc::from(vec![0u8; 32]);
+        let meta = zencodec::Metadata::none().with_icc(fake_icc);
+        let mut job = qcfg.clone().job();
+        job.metadata = Some(meta.clone());
+        job.metadata_requirement = Some(meta);
+        let enc = job.encoder().unwrap();
+        let err =
+            enc.build_request_from(qcfg.inner(), PixelLayout::Rgb8Srgb, &ColorBinding::Metadata);
+        assert!(err.is_err());
     }
 }

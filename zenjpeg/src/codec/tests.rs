@@ -223,11 +223,16 @@ mod api_tests {
         assert!(header.is_xyb);
         assert!(header.icc_profile.is_some());
         assert_eq!(
-            decode_descriptor(&[], &header, None).unwrap(),
+            decode_descriptor(&[], &header, CmykHandling::Passthrough).unwrap(),
             ZenPixelFormat::RGB8_SRGB
         );
         assert_eq!(
-            decode_descriptor(&[ZenPixelFormat::RGBAF32_LINEAR], &header, None).unwrap(),
+            decode_descriptor(
+                &[ZenPixelFormat::RGBAF32_LINEAR],
+                &header,
+                CmykHandling::Passthrough
+            )
+            .unwrap(),
             ZenPixelFormat::RGBAF32_LINEAR
         );
         let decoded = JpegDecoderConfig::new().decode(&encoded).unwrap();
@@ -240,7 +245,9 @@ mod api_tests {
         header.is_xyb = false;
         header.icc_profile = Some(b"invalid unconverted ICC".to_vec());
         assert!(matches!(
-            decode_descriptor(&[], &header, None).unwrap().color(),
+            decode_descriptor(&[], &header, CmykHandling::Passthrough)
+                .unwrap()
+                .color(),
             zenpixels::ColorSpace::Rgb {
                 transfer: zenpixels::Transfer::Unknown,
                 ..
@@ -1714,6 +1721,75 @@ mod push_decode_stride_tests {
     }
 
     #[test]
+    fn negotiated_layout_overrides_inner_exact_output() {
+        use crate::decoder::{DecodeConfig, IdctMethod, Output, Reconstruction};
+        use zencodec::decode::{DecodeJob as _, DecoderConfig as _, StreamingDecode as _};
+        let pixels: Vec<_> = (0..256u32)
+            .map(|i| rgb::RGB8::new((i * 77) as u8, (i * i) as u8, (i * 113) as u8))
+            .collect();
+        let jpeg =
+            crate::encoder::EncoderConfig::ycbcr(85, crate::encode::ChromaSubsampling::Quarter)
+                .progressive(false)
+                .encode(&pixels, 16, 16)
+                .unwrap();
+        let preferred = [ZenPixelFormat::RGB8_SRGB];
+        let mut cfg = JpegDecoderConfig::new();
+        *cfg.inner_mut() = DecodeConfig::new().with_output(Output::Bounded {
+            format: ZenPixelFormat::GRAY8_SRGB,
+            via: Reconstruction::Integer(IdctMethod::Jpegli),
+        });
+        let expected = DecodeConfig::new()
+            .with_output(Output::Source {
+                format: crate::decoder::Rows::Rgb8,
+                via: Reconstruction::Integer(IdctMethod::Jpegli),
+            })
+            .decode(&jpeg, enough::Unstoppable)
+            .unwrap()
+            .into_pixels_u8()
+            .unwrap();
+        assert_ne!(
+            expected,
+            DecodeConfig::new()
+                .decode(&jpeg, enough::Unstoppable)
+                .unwrap()
+                .pixels_u8()
+                .unwrap()
+        );
+        let output = cfg
+            .dyn_job()
+            .into_decoder(Cow::Borrowed(&jpeg), &preferred)
+            .unwrap()
+            .decode()
+            .unwrap();
+        let mut stream = cfg
+            .clone()
+            .job()
+            .streaming_decoder(Cow::Borrowed(&jpeg), &preferred)
+            .unwrap();
+        let mut sink = StridedSink {
+            data: vec![],
+            stride: 0,
+            w: 0,
+            h: 0,
+        };
+        cfg.dyn_job()
+            .push_decode(Cow::Borrowed(&jpeg), &mut sink, &preferred)
+            .unwrap();
+        let mut rows = 0;
+        while let Some((y, batch)) = stream.next_batch().unwrap() {
+            for dy in 0..batch.height() {
+                let row = (y + dy) as usize;
+                let want = &expected[row * 48..row * 48 + 48];
+                assert_eq!(output.pixels().row(y + dy), want);
+                assert_eq!(batch.row(dy), want);
+                assert_eq!(&sink.data[row * sink.stride..row * sink.stride + 48], want);
+                rows += 1;
+            }
+        }
+        assert_eq!(rows, 16);
+    }
+
+    #[test]
     fn push_decode_bgra_matches_buffered() {
         let config =
             crate::encoder::EncoderConfig::ycbcr(85, crate::encode::ChromaSubsampling::Quarter)
@@ -1869,6 +1945,169 @@ mod push_decode_stride_tests {
         // Larger image ⇒ strictly larger peak and wall time.
         assert!(el_peak > es_peak);
         assert!(el.wall_ms().unwrap_or(0) >= es.wall_ms().unwrap_or(0));
+    }
+
+    #[test]
+    fn estimate_decode_resources_includes_padded_planes_and_double_frame() {
+        use zencodec::decode::DecoderConfig;
+        use zencodec::estimate::{ComputeEnvironment, ImageCharacteristics};
+
+        let compute = ComputeEnvironment::conservative();
+        let cfg = JpegDecoderConfig::new();
+
+        for (w, h, fmt) in [
+            (100u32, 70u32, ZenPixelFormat::RGB8_SRGB),
+            (1000, 1000, ZenPixelFormat::RGBA8_SRGB),
+            (256, 256, ZenPixelFormat::RGB16_SRGB),
+            (256, 256, ZenPixelFormat::RGBAF32_LINEAR),
+        ] {
+            let img = ImageCharacteristics::new(w, h, fmt.clone());
+            let est = DecoderConfig::estimate_decode_resources(&cfg, &img, &compute);
+            let padded = u64::from(w).next_multiple_of(32) * u64::from(h).next_multiple_of(32);
+            let planes = padded * 4 * (2 + 4);
+            let frame =
+                u64::from(w) * u64::from(h) * (fmt.layout().bytes_per_pixel() as u64).max(4);
+            let min_bound = planes + frame * 2;
+            let peak_max = est.peak_memory_bytes_max().expect("peak_max modeled");
+            assert!(
+                peak_max >= min_bound,
+                "{w}x{h} {fmt:?}: peak_max {peak_max} < expected bound {min_bound}"
+            );
+            assert!(peak_max >= est.peak_memory_bytes_est().unwrap());
+        }
+
+        // Saturating arithmetic on extreme dimensions must not wrap.
+        let huge = ImageCharacteristics::new(u32::MAX, u32::MAX, ZenPixelFormat::RGBA8_SRGB);
+        let huge_est = DecoderConfig::estimate_decode_resources(&cfg, &huge, &compute);
+        assert_eq!(huge_est.peak_memory_bytes_max(), Some(u64::MAX));
+    }
+
+    #[test]
+    fn probe_reports_progressive_and_ultrahdr_xmp_gain_map() {
+        use crate::encoder::{ChromaSubsampling, EncoderConfig, EncoderSegments, PixelLayout};
+        use zencodec::decode::{DecodeJob as _, DecoderConfig as _};
+        use zencodec::gainmap::GainMapPresence;
+
+        let pixels = vec![128u8; 32 * 32 * 3];
+
+        // Baseline vs progressive reporting in JpegDecodeJob::probe.
+        let baseline = EncoderConfig::ycbcr(85.0, ChromaSubsampling::Quarter)
+            .progressive(false)
+            .encode_bytes(&pixels, 32, 32, PixelLayout::Rgb8Srgb)
+            .unwrap();
+        let progressive = EncoderConfig::ycbcr(85.0, ChromaSubsampling::Quarter)
+            .progressive(true)
+            .encode_bytes(&pixels, 32, 32, PixelLayout::Rgb8Srgb)
+            .unwrap();
+
+        let job = JpegDecoderConfig::new().job();
+        let base_info = job.probe(&baseline).unwrap();
+        assert!(!base_info.is_progressive);
+        assert!(!base_info.supplements.gain_map);
+        assert_eq!(base_info.gain_map, GainMapPresence::Unknown);
+
+        let prog_info = job.probe(&progressive).unwrap();
+        assert!(prog_info.is_progressive);
+        assert!(!prog_info.supplements.gain_map);
+
+        // Unconditional byte/substring gain-map detection in probe() — works even
+        // when `feature = "metadata"` is disabled or `DecodePolicy` strips XMP.
+        let minimal_uhdr_xmp = concat!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">"#,
+            r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">"#,
+            r#"<rdf:Description xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/" "#,
+            r#"hdrgm:Version="1.0" hdrgm:GainMapMax="2.0" hdrgm:HDRCapacityMax="2.0"/>"#,
+            r#"</rdf:RDF></x:xmpmeta>"#,
+        );
+        let with_raw_xmp = EncoderConfig::ycbcr(85.0, ChromaSubsampling::Quarter)
+            .progressive(false)
+            .with_segments(EncoderSegments::new().set_xmp(minimal_uhdr_xmp))
+            .encode_bytes(&pixels, 32, 32, PixelLayout::Rgb8Srgb)
+            .unwrap();
+        let raw_probed = job.probe(&with_raw_xmp).unwrap();
+        assert!(!raw_probed.is_progressive);
+        assert!(raw_probed.supplements.gain_map);
+
+        // Even with allow_xmp = false, header byte scan still reports
+        // `supplements.gain_map` without exposing the XMP payload.
+        let mut strict_job = JpegDecoderConfig::new().job();
+        strict_job
+            .try_set_policy(zencodec::decode::DecodePolicy::none().with_allow_xmp(false))
+            .unwrap();
+        let strict_probed = strict_job.probe(&with_raw_xmp).unwrap();
+        assert!(strict_probed.embedded_metadata.xmp.is_none());
+        assert!(strict_probed.supplements.gain_map);
+        let strict_full = strict_job.probe_full(&with_raw_xmp).unwrap();
+        assert!(strict_full.embedded_metadata.xmp.is_none());
+        assert!(strict_full.supplements.gain_map);
+
+        // Cover malformed/edge-case framing in the zero-alloc APP1 byte scanner.
+        assert!(!crate::codec::info::jpeg_headers_indicate_gain_map(b""));
+        assert!(!crate::codec::info::jpeg_headers_indicate_gain_map(
+            b"PNG\r"
+        ));
+        assert!(!crate::codec::info::jpeg_headers_indicate_gain_map(&[
+            0xFF, 0xD8, 0x00, 0xFF, 0xFF,
+        ]));
+        assert!(!crate::codec::info::jpeg_headers_indicate_gain_map(&[
+            0xFF, 0xD8, 0xFF, 0x01, 0xFF, 0xE1, 0x00,
+        ]));
+        assert!(!crate::codec::info::jpeg_headers_indicate_gain_map(&[
+            0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x01,
+        ]));
+        assert!(!crate::codec::info::jpeg_headers_indicate_gain_map(&[
+            0xFF, 0xD8, 0xFF, 0xD9,
+        ]));
+        let mut ext_xmp_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        let ext_payload = b"http://ns.adobe.com/xmp/extension/\0<x Item:Semantic=\"GainMap\"/>";
+        let ext_len = (ext_payload.len() + 2) as u16;
+        ext_xmp_jpeg.extend_from_slice(&ext_len.to_be_bytes());
+        ext_xmp_jpeg.extend_from_slice(ext_payload);
+        ext_xmp_jpeg.extend_from_slice(&[0xFF, 0xDA]);
+        assert!(crate::codec::info::jpeg_headers_indicate_gain_map(
+            &ext_xmp_jpeg
+        ));
+
+        // UltraHDR full XMP parameter parsing when `metadata` is compiled in.
+        #[cfg(feature = "metadata")]
+        {
+            let params = zenpixels::GainMapMetadata::sdr_to_hdr_stops(2.5).unwrap();
+            let full_xmp = crate::container::xmp::generate_xmp(&params, 1024).unwrap();
+            let with_full_xmp = EncoderConfig::ycbcr(85.0, ChromaSubsampling::Quarter)
+                .progressive(false)
+                .with_segments(EncoderSegments::new().set_xmp(&full_xmp))
+                .encode_bytes(&pixels, 32, 32, PixelLayout::Rgb8Srgb)
+                .unwrap();
+
+            let probed = job.probe(&with_full_xmp).unwrap();
+            assert!(!probed.is_progressive);
+            assert!(probed.supplements.gain_map);
+            match &probed.gain_map {
+                GainMapPresence::Available(gm) => {
+                    assert!(
+                        (gm.params.channel(0).max_gain_stops().to_f64() - 2.5).abs() < 1e-4,
+                        "parsed max gain stops mismatch: {:?}",
+                        gm.params
+                    );
+                }
+                other => panic!("expected GainMapPresence::Available, got {other:?}"),
+            }
+            let probed_full = job.probe_full(&with_full_xmp).unwrap();
+            assert_eq!(probed_full.gain_map, probed.gain_map);
+
+            // Primary-only XMP (hdrgm:Version + GContainer directory, no numeric params)
+            // marks supplements.gain_map while keeping GainMapPresence::Unknown.
+            let primary_xmp = crate::container::xmp::generate_primary_xmp(1024);
+            let with_primary_xmp = EncoderConfig::ycbcr(85.0, ChromaSubsampling::Quarter)
+                .progressive(true)
+                .with_segments(EncoderSegments::new().set_xmp(&primary_xmp))
+                .encode_bytes(&pixels, 32, 32, PixelLayout::Rgb8Srgb)
+                .unwrap();
+            let probed_primary = job.probe(&with_primary_xmp).unwrap();
+            assert!(probed_primary.is_progressive);
+            assert!(probed_primary.supplements.gain_map);
+            assert_eq!(probed_primary.gain_map, GainMapPresence::Unknown);
+        }
     }
 }
 
@@ -2154,6 +2393,42 @@ mod incremental_decode_tests {
         enc.push_packed(bytemuck::cast_slice(&pixels), enough::Unstoppable)
             .unwrap();
         enc.finish().unwrap()
+    }
+
+    #[test]
+    fn incremental_keeps_idct_when_overriding_layout() {
+        use crate::decoder::{DecodeConfig, IdctMethod, Output, Reconstruction};
+        let jpeg = encode_baseline(128, 128, ChromaSubsampling::Quarter);
+        let mut cfg = JpegDecoderConfig::new();
+        *cfg.inner_mut() = DecodeConfig::new()
+            .with_output(Output::Bounded {
+                format: ZenPixelFormat::GRAY8_SRGB,
+                via: Reconstruction::Integer(IdctMethod::Jpegli),
+            })
+            .chroma_upsampling(crate::decode::ChromaUpsampling::NearestNeighbor);
+        let job = || {
+            cfg.clone()
+                .job()
+                .with_orientation(zencodec::OrientationHint::Preserve)
+        };
+        let preferred = [ZenPixelFormat::RGB8_SRGB];
+        let full = job()
+            .decoder(Cow::Borrowed(&jpeg), &preferred)
+            .unwrap()
+            .decode()
+            .unwrap();
+        let mut inc = job().into_incremental_decoder(&preferred).unwrap();
+        let (sink, _, before_eof) = drive_incremental_with_sink(
+            &mut inc,
+            &jpeg,
+            128,
+            CollectSink {
+                deferred: true,
+                ..CollectSink::new(16)
+            },
+        );
+        assert!(before_eof);
+        assert_eq!(sink.pixels, full.pixels().as_contiguous_bytes().unwrap());
     }
 
     #[test]
@@ -3070,7 +3345,7 @@ mod incremental_decode_tests {
     fn with_subsampling_preserves_other_settings() {
         let cfg = JpegEncoderConfig::new()
             .with_calibrated_quality(82.0)
-            .with_sharp_yuv(true)
+            .with_downsampling_method(crate::encoder::DownsamplingMethod::GammaAwareIterative)
             .with_progressive(false)
             .with_huffman(crate::encode::encoder_types::HuffmanStrategy::Fixed)
             .with_subsampling(ChromaSubsampling::None);
@@ -3342,5 +3617,56 @@ mod incremental_decode_tests {
             })
             .collect();
         assert_eq!(got_inc, expected_rows);
+    }
+
+    #[test]
+    fn streaming_decoder_honors_job_limits_on_header_probe() {
+        use zencodec::decode::{Decode as _, DecodeJob as _, DecoderConfig as _};
+
+        let (w, h) = (32u32, 32u32);
+        let pixels = vec![128u8; (w * h * 3) as usize];
+        let jpeg = EncoderConfig::ycbcr(85.0, ChromaSubsampling::Quarter)
+            .progressive(false)
+            .encode_bytes(&pixels, w, h, PixelLayout::Rgb8Srgb)
+            .unwrap();
+
+        // Inner config caps max_pixels below the image, while job limits raise it:
+        // decode() and streaming_decoder() must both apply job limits on header probe.
+        let mut cfg = JpegDecoderConfig::new();
+        cfg.inner_mut().max_pixels = 100;
+        let raised = ResourceLimits::none().with_max_pixels(10_000);
+        assert!(
+            cfg.clone()
+                .job()
+                .with_limits(raised)
+                .decoder(Cow::Borrowed(&jpeg), &[])
+                .unwrap()
+                .decode()
+                .is_ok()
+        );
+        assert!(
+            cfg.clone()
+                .job()
+                .with_limits(raised)
+                .streaming_decoder(Cow::Borrowed(&jpeg), &[])
+                .is_ok(),
+            "streaming_decoder ignored job max_pixels override on header probe"
+        );
+
+        // Fresh deblocked streaming_decoder must refuse with_native_planar().
+        let err = JpegDecoderConfig::new()
+            .with_deblock(crate::decode::DeblockMode::Auto)
+            .job()
+            .with_limits(
+                ResourceLimits::none().with_threading(zencodec::ThreadingPolicy::Sequential),
+            )
+            .streaming_decoder(Cow::Borrowed(&jpeg), &[ZenPixelFormat::RGB8_SRGB])
+            .unwrap()
+            .with_native_planar()
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("native"),
+            "unexpected error for deblocked with_native_planar: {err}"
+        );
     }
 }

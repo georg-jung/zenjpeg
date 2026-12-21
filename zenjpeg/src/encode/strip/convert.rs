@@ -69,10 +69,63 @@ impl<'a> PlaneStripMut<'a> {
     }
 }
 
+/// Largest linear sample XYB encodes; larger samples encode as the cap, and
+/// negative samples as 0.
+///
+/// XYB keeps linear light above white, but its scaled samples grow without
+/// limit: level-shifted, 2,842 for gray at linear 1,000, and -702 to 1,741
+/// with every channel in [0, cap]. Within +/-2,047 the DC coefficient stays
+/// inside the 16383 limit of XYB's SOF1 frames (the DC trellis bound) at
+/// quantizer 1 (13,923 at most over the cube's corners and a 9^3 grid), and
+/// no quantizer reaches i16::MIN, whose category 16 no JPEG can hold. A
+/// negative sample beside a large one escapes that range: (-531, 256, 0)
+/// zeroes red's opsin absorbance but not green's, and its X saturates.
+const XYB_LINEAR_CAP: f32 = 256.0;
+
+/// NaN stays NaN: the opsin stage reads it as zero absorbance, as before.
+fn cap_xyb_linear(v: f32) -> f32 {
+    v.clamp(0.0, XYB_LINEAR_CAP)
+}
+
+/// Clamp a pre-converted YCbCr sample (0-255 scale, not centred) to the range
+/// full-range BT.601 conversion of 8-bit RGB produces: Cb and Cr reach 255.5.
+/// Within it every coefficient fits baseline JPEG; NaN becomes 0.
+fn ycbcr_sample(v: f32) -> f32 {
+    if v > 0.0 { v.min(255.5) } else { 0.0 }
+}
+
 impl StripProcessor {
     /// Copies YCbCr f32 data to strip buffers with level shift.
     ///
     /// Converts from centered [-128, 127] to JPEG range [0, 255].
+    /// Copy interleaved Y, Cb, Cr rows (u8 for `PixelFormat::Rgb`, f32 for
+    /// `PixelFormat::RgbF32`, both 0-255) into the strip buffers, as
+    /// [`Self::copy_ycbcr_to_strips`] stores centred planes after its shift.
+    pub(super) fn copy_interleaved_ycbcr(&mut self, strip: &[u8], strip_height: usize) {
+        let width = self.layout.width;
+        let padded_width = self.layout.padded_width;
+        let float = self.pixel_format == PixelFormat::RgbF32;
+        let bpp = if float { 12 } else { 3 };
+        for row in 0..strip_height {
+            let src = &strip[row * width * bpp..(row + 1) * width * bpp];
+            for (x, pixel) in src.chunks_exact(bpp).enumerate() {
+                let [y, cb, cr] = if float {
+                    bytemuck::pod_read_unaligned::<[f32; 3]>(pixel)
+                } else {
+                    [
+                        f32::from(pixel[0]),
+                        f32::from(pixel[1]),
+                        f32::from(pixel[2]),
+                    ]
+                };
+                self.y_strip[row * padded_width + x] = ycbcr_sample(y);
+                self.cb_strip[row * width + x] = ycbcr_sample(cb);
+                self.cr_strip[row * width + x] = ycbcr_sample(cr);
+            }
+            PlaneStripMut::new(&mut self.y_strip, padded_width).pad_row_right(row, width);
+        }
+    }
+
     pub(super) fn copy_ycbcr_to_strips(
         &mut self,
         y_row: &[f32],
@@ -104,7 +157,7 @@ impl StripProcessor {
 
             // Copy and level-shift Y values
             for x in 0..width {
-                self.y_strip[dst_start + x] = y_row[src_start + x] + 128.0;
+                self.y_strip[dst_start + x] = ycbcr_sample(y_row[src_start + x] + 128.0);
             }
 
             // Edge-pad Y row
@@ -115,8 +168,8 @@ impl StripProcessor {
         if !self.pixel_format.is_grayscale() {
             let num_pixels = strip_height * width;
             for i in 0..num_pixels {
-                self.cb_strip[i] = cb_row[i] + 128.0;
-                self.cr_strip[i] = cr_row[i] + 128.0;
+                self.cb_strip[i] = ycbcr_sample(cb_row[i] + 128.0);
+                self.cr_strip[i] = ycbcr_sample(cr_row[i] + 128.0);
             }
         }
 
@@ -161,7 +214,7 @@ impl StripProcessor {
             let dst_start = row * padded_width;
 
             for x in 0..width {
-                self.y_strip[dst_start + x] = planes.y[src_start + x] + 128.0;
+                self.y_strip[dst_start + x] = ycbcr_sample(planes.y[src_start + x] + 128.0);
             }
 
             PlaneStripMut::new(&mut self.y_strip, padded_width).pad_row_right(row, width);
@@ -173,8 +226,8 @@ impl StripProcessor {
                 let dst = row * chroma_width;
                 let (cb_src, cr_src) = (row * planes.cb_stride, row * planes.cr_stride);
                 for x in 0..chroma_width {
-                    self.cb_down[dst + x] = planes.cb[cb_src + x] + 128.0;
-                    self.cr_down[dst + x] = planes.cr[cr_src + x] + 128.0;
+                    self.cb_down[dst + x] = ycbcr_sample(planes.cb[cb_src + x] + 128.0);
+                    self.cr_down[dst + x] = ycbcr_sample(planes.cr[cr_src + x] + 128.0);
                 }
             }
             // DCT and vertical edge replication consume padded chroma rows.
@@ -315,7 +368,7 @@ impl StripProcessor {
             }
             // 16-bit and float formats: linear RGB input
             // Uses optimized LUT conversion: linear -> sRGB -> YCbCr
-            // For HDR (values > 1.0), applies Reinhard tone mapping
+            // Samples outside [0, 1] clamp (linear_lut::clamp_unit)
             PixelFormat::Gray16 => {
                 use super::super::linear_lut::linear_u16_to_srgb_255;
 
@@ -710,7 +763,7 @@ impl StripProcessor {
                                 rgb_strip[src_idx + 10],
                                 rgb_strip[src_idx + 11],
                             ]);
-                            (r, g, b)
+                            (cap_xyb_linear(r), cap_xyb_linear(g), cap_xyb_linear(b))
                         }
                         _ => unreachable!(),
                     };
@@ -795,6 +848,177 @@ impl StripProcessor {
                     self.cb_strip[dst_start + x] = self.cb_strip[src_start + x];
                 }
                 PlaneStripMut::new(&mut self.cb_strip, padded_width).pad_row_right(row, width);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Converts RGB/RGBA/BGR/BGRA/16-bit/f32 strip to QYbr planes (`[Y_cl, Rg, By]`).
+    ///
+    /// Layout invariants established on return:
+    /// - `y_strip` (`Y_cl`): full-res, **padded** stride (`padded_width`), right-padded.
+    /// - `cb_strip` (`Rg`): full-res, **padded** stride (`padded_width`), right-padded.
+    /// - `cr_down` (`By`): `b_width × b_strip_height`, **padded** stride (`padded_b_width`),
+    ///   horizontally AND vertically padded (`Full`: full-res; `ByQuarter`: 2x2 downsampled).
+    pub(super) fn convert_strip_to_qybr(
+        &mut self,
+        rgb_strip: &[u8],
+        strip_height: usize,
+    ) -> Result<()> {
+        let width = self.layout.width;
+        let padded_width = self.layout.padded_width;
+        let bpp = self.pixel_format.bytes_per_pixel();
+        let qybr_full = self.layout.is_c2_full();
+
+        let is_u8_rgb = matches!(
+            self.pixel_format,
+            PixelFormat::Rgb
+                | PixelFormat::Rgba
+                | PixelFormat::Bgr
+                | PixelFormat::Bgra
+                | PixelFormat::Bgrx
+        );
+        let is_bgr = matches!(
+            self.pixel_format,
+            PixelFormat::Bgr | PixelFormat::Bgra | PixelFormat::Bgrx
+        );
+
+        if is_u8_rgb {
+            for row in 0..strip_height {
+                let row_byte_start = row * width * bpp;
+                let padded_row_start = row * padded_width;
+                let src_row = &rgb_strip[row_byte_start..row_byte_start + width * bpp];
+
+                if qybr_full {
+                    crate::color::qybr::rgb_u8_row_to_qybr_planes(
+                        src_row,
+                        &mut self.y_strip[padded_row_start..padded_row_start + width],
+                        &mut self.cb_strip[padded_row_start..padded_row_start + width],
+                        &mut self.cr_down[padded_row_start..padded_row_start + width],
+                        width,
+                        bpp,
+                        is_bgr,
+                    );
+                    PlaneStripMut::new(&mut self.cr_down, padded_width).pad_row_right(row, width);
+                } else {
+                    let packed_row_start = row * width;
+                    crate::color::qybr::rgb_u8_row_to_qybr_planes(
+                        src_row,
+                        &mut self.y_strip[padded_row_start..padded_row_start + width],
+                        &mut self.cb_strip[padded_row_start..padded_row_start + width],
+                        &mut self.cr_strip[packed_row_start..packed_row_start + width],
+                        width,
+                        bpp,
+                        is_bgr,
+                    );
+                }
+                PlaneStripMut::new(&mut self.y_strip, padded_width).pad_row_right(row, width);
+                PlaneStripMut::new(&mut self.cb_strip, padded_width).pad_row_right(row, width);
+            }
+        } else {
+            let is_16bit = match self.pixel_format {
+                PixelFormat::Rgb16 | PixelFormat::Rgba16 => true,
+                PixelFormat::RgbF32 | PixelFormat::RgbaF32 => false,
+                _ => {
+                    return Err(crate::error::Error::unsupported_feature(
+                        "QYbr encoding requires an RGB-family pixel format",
+                    ));
+                }
+            };
+            for row in 0..strip_height {
+                let row_byte_start = row * width * bpp;
+                let padded_row_start = row * padded_width;
+                let by_row_start = if qybr_full {
+                    padded_row_start
+                } else {
+                    row * width
+                };
+                let by_buf = if qybr_full {
+                    &mut self.cr_down
+                } else {
+                    &mut self.cr_strip
+                };
+
+                for x in 0..width {
+                    let src_idx = row_byte_start + x * bpp;
+                    let (r_lin, g_lin, b_lin) = if is_16bit {
+                        (
+                            u16::from_ne_bytes([rgb_strip[src_idx], rgb_strip[src_idx + 1]]) as f32
+                                / 65535.0,
+                            u16::from_ne_bytes([rgb_strip[src_idx + 2], rgb_strip[src_idx + 3]])
+                                as f32
+                                / 65535.0,
+                            u16::from_ne_bytes([rgb_strip[src_idx + 4], rgb_strip[src_idx + 5]])
+                                as f32
+                                / 65535.0,
+                        )
+                    } else {
+                        (
+                            f32::from_ne_bytes([
+                                rgb_strip[src_idx],
+                                rgb_strip[src_idx + 1],
+                                rgb_strip[src_idx + 2],
+                                rgb_strip[src_idx + 3],
+                            ])
+                            .clamp(0.0, 1.0),
+                            f32::from_ne_bytes([
+                                rgb_strip[src_idx + 4],
+                                rgb_strip[src_idx + 5],
+                                rgb_strip[src_idx + 6],
+                                rgb_strip[src_idx + 7],
+                            ])
+                            .clamp(0.0, 1.0),
+                            f32::from_ne_bytes([
+                                rgb_strip[src_idx + 8],
+                                rgb_strip[src_idx + 9],
+                                rgb_strip[src_idx + 10],
+                                rgb_strip[src_idx + 11],
+                            ])
+                            .clamp(0.0, 1.0),
+                        )
+                    };
+                    self.y_strip[padded_row_start + x] =
+                        linear_srgb::default::linear_to_srgb(r_lin) * 255.0;
+                    self.cb_strip[padded_row_start + x] =
+                        linear_srgb::default::linear_to_srgb(g_lin) * 255.0;
+                    by_buf[by_row_start + x] = linear_srgb::default::linear_to_srgb(b_lin) * 255.0;
+                }
+
+                crate::color::qybr::srgb_f32_planes_to_qybr_inplace(
+                    &mut self.y_strip[padded_row_start..padded_row_start + width],
+                    &mut self.cb_strip[padded_row_start..padded_row_start + width],
+                    &mut by_buf[by_row_start..by_row_start + width],
+                );
+                PlaneStripMut::new(&mut self.y_strip, padded_width).pad_row_right(row, width);
+                PlaneStripMut::new(&mut self.cb_strip, padded_width).pad_row_right(row, width);
+                if qybr_full {
+                    PlaneStripMut::new(&mut self.cr_down, padded_width).pad_row_right(row, width);
+                }
+            }
+        }
+
+        let b_width = self.layout.b_width;
+        let b_height = self.layout.b_strip_height_for(strip_height);
+
+        if !qybr_full {
+            crate::encode_simd::downsample_2x2_simd_inplace(
+                &self.cr_strip[..strip_height * width],
+                width,
+                strip_height,
+                &mut self.cr_down[..b_width * b_height],
+            );
+            self.pad_b_down_strip(b_height, b_width);
+        }
+
+        // Vertically pad By plane for partial bottom strips.
+        let b_target = self.layout.b_strip_height;
+        if b_height < b_target {
+            let padded_b_width = self.layout.padded_b_width;
+            let src = (b_height - 1) * padded_b_width;
+            for row in b_height..b_target {
+                let dst = row * padded_b_width;
+                self.cr_down.copy_within(src..src + padded_b_width, dst);
             }
         }
 
@@ -957,15 +1181,10 @@ impl StripProcessor {
                     .replicate_row_down(last_row, actual_height..target_height);
                 PlaneStripMut::new(&mut self.cr_strip, padded_width)
                     .replicate_row_down(last_row, actual_height..target_height);
-            } else if self.layout.use_xyb {
-                // XYB (issue #186): convert_strip_to_xyb has already
-                // rearranged cb_strip (the perceptual-Y plane) to PADDED
-                // layout, so replicate full padded rows — the old packed
-                // `width`-stride replication landed at shifted offsets,
-                // corrupting the tail of the last real row and filling the
-                // pad rows with phase-shifted data. cr_strip is post-convert
-                // scratch under XYB (B already lives in cr_down, vertically
-                // padded inside the converter) — nothing to pad.
+            } else if self.layout.use_xyb || self.layout.use_qybr {
+                // XYB / QYbr (issue #186): cb_strip is already in PADDED layout,
+                // so replicate full padded rows. cr_down is vertically padded inside
+                // the converter.
                 PlaneStripMut::new(&mut self.cb_strip, padded_width)
                     .replicate_row_down(last_row, actual_height..target_height);
             } else {

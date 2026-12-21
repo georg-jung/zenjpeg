@@ -7,6 +7,79 @@ use super::decode::{select_decode_descriptor, will_auto_orient};
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
+/// Zero-allocation byte-slice substring check (`needle` in `haystack`).
+#[inline]
+fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Fast, feature-independent substring check for UltraHDR / ISO 21496-1 gain-map
+/// XMP markers (`hdrgm:` namespace or GContainer `Item:Semantic="GainMap"`).
+pub(super) fn xmp_indicates_gain_map(xmp: &[u8]) -> bool {
+    bytes_contains(xmp, b"hdrgm:")
+        || bytes_contains(xmp, b"http://ns.adobe.com/hdr-gain-map/")
+        || (bytes_contains(xmp, b"Item:Semantic") && bytes_contains(xmp, b"GainMap"))
+}
+
+/// Scan JPEG APP1 XMP segments before the first `SOS` (`0xFF 0xDA`) for gain-map
+/// XMP markers using pure byte-slice substring matching.
+///
+/// Works in every feature configuration (including builds without `metadata`)
+/// and even when `DecodePolicy` disables XMP preservation (`allow_xmp = false`).
+pub(super) fn jpeg_headers_indicate_gain_map(data: &[u8]) -> bool {
+    const XMP_STD_PREFIX: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+    const XMP_EXT_PREFIX: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
+
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+        return false;
+    }
+    let mut i = 2usize;
+    while i + 1 < data.len() {
+        // Skip any non-marker fill bytes or padding 0xFF bytes.
+        if data[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        while i < data.len() && data[i] == 0xFF {
+            i += 1;
+        }
+        if i >= data.len() {
+            break;
+        }
+        let marker = data[i];
+        i += 1;
+        // Stop at SOS (0xDA) or EOI (0xD9).
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        // Standalone markers (RST0..RST7, TEM, SOI) have no length field.
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        if i + 2 > data.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
+        if seg_len < 2 {
+            break;
+        }
+        let payload_start = i + 2;
+        let payload_end = payload_start.saturating_add(seg_len - 2).min(data.len());
+        if marker == 0xE1 {
+            let payload = &data[payload_start..payload_end];
+            if let Some(xmp) = payload
+                .strip_prefix(XMP_STD_PREFIX)
+                .or_else(|| payload.strip_prefix(XMP_EXT_PREFIX))
+                && xmp_indicates_gain_map(xmp)
+            {
+                return true;
+            }
+        }
+        i = payload_end;
+    }
+    false
+}
+
 /// Convert JpegInfo to zc ImageInfo.
 pub(super) fn to_image_info(info: &crate::decode::JpegInfo) -> ImageInfo {
     let mut img_info = ImageInfo::new(
@@ -30,6 +103,18 @@ pub(super) fn to_image_info(info: &crate::decode::JpegInfo) -> ImageInfo {
     }
     if let Some(ref xmp) = info.xmp {
         img_info = img_info.with_xmp(xmp.as_bytes().to_vec());
+        // Fast unconditional substring check works even without `feature = "metadata"`.
+        if xmp_indicates_gain_map(xmp.as_bytes()) {
+            img_info.supplements.gain_map = true;
+            // When `metadata` is compiled in, also parse full numeric gain-map
+            // parameters into `GainMapPresence::Available` without decoding pixels.
+            #[cfg(feature = "metadata")]
+            if let Ok((metadata, _item_len)) = crate::container::xmp::parse_xmp(xmp) {
+                img_info.gain_map = zencodec::gainmap::GainMapPresence::Available(
+                    alloc::boxed::Box::new(zencodec::gainmap::GainMapInfo::new(metadata, 0, 0, 0)),
+                );
+            }
+        }
     }
 
     if let Some(ref jfif) = info.jfif
@@ -74,7 +159,12 @@ fn populate_probe_scope(probe: &crate::container::ContainerProbe, info: &mut Ima
             random_access: true,
         };
     }
-    if !probe.truncated() && !gain_map && !auxiliary && probe.image_ranges().len() == 1 {
+    if !probe.truncated()
+        && !gain_map
+        && !auxiliary
+        && probe.image_ranges().len() == 1
+        && matches!(info.gain_map, zencodec::gainmap::GainMapPresence::Unknown)
+    {
         info.gain_map = zencodec::gainmap::GainMapPresence::Absent;
     }
 }
@@ -90,14 +180,6 @@ pub(super) fn source_color_from_header(
     sc
 }
 
-/// Whether reads for `descriptor` need the strip's planes (gray and f32
-/// reads of YCbCr frames), which the wave-only scanline reader does not keep.
-pub(super) fn needs_plane_reads(descriptor: &PixelFormat) -> bool {
-    use zenpixels::{ChannelOrder, SampleType};
-    descriptor.layout().sample() == SampleType::F32
-        || descriptor.layout().order() == ChannelOrder::Gray
-}
-
 /// Derive the correct [`PixelFormat`] for decoded JPEG pixels.
 ///
 /// Uses the shared zencodec utility to map source color metadata to a
@@ -105,41 +187,31 @@ pub(super) fn needs_plane_reads(descriptor: &PixelFormat) -> bool {
 pub(super) fn decode_descriptor(
     preferred: &[PixelFormat],
     header: &crate::decode::JpegInfo,
-    correct_color: Option<&crate::color::icc::TargetColorSpace>,
+    cmyk_handling: super::decode::CmykHandling,
 ) -> Result<PixelFormat, crate::error::Error> {
-    let base = select_decode_descriptor(preferred, header.num_components, header.precision);
+    let base = select_decode_descriptor(
+        preferred,
+        header.num_components,
+        header.precision,
+        header.mode,
+        cmyk_handling,
+    );
     let sc = source_color_from_header(header);
-    // XYB inversion produces sRGB. Native float reconstruction returns linear values.
-    decoded_pixel_spec(base, &sc, header.is_xyb, correct_color)
+    // XYB and QYbr inversion produce sRGB. Native float reconstruction returns linear values.
+    decoded_pixel_spec(base, &sc, header.is_xyb || header.is_qybr())
 }
 
 pub(super) fn decoded_pixel_spec(
     base: PixelFormat,
     source: &zencodec::decode::SourceColor,
     xyb: bool,
-    corrected: Option<&crate::color::icc::TargetColorSpace>,
 ) -> Result<PixelFormat, crate::error::Error> {
-    use crate::color::icc::TargetColorSpace;
     use zenpixels::{Primaries, SampleType, Transfer};
 
     if xyb {
         return Ok(base);
     }
-    if cfg!(feature = "moxcms")
-        && source.icc_profile.is_some()
-        && base.layout().order().is_rgb_family()
-        && corrected.is_some()
-    {
-        let primaries = match corrected {
-            Some(TargetColorSpace::DisplayP3) => Primaries::DisplayP3,
-            Some(TargetColorSpace::Rec2020) => Primaries::Bt2020,
-            _ => Primaries::Bt709,
-        };
-        return base
-            .with_primaries(primaries)
-            .map_err(|error| crate::error::Error::icc_error(alloc::format!("{error}")));
-    }
-    if base.layout().sample() == SampleType::F32 {
+    if base.layout().sample() == SampleType::F32 && !base.layout().order().is_cmyk_family() {
         let origin = source.authoritative_origin();
         let primaries = if let Some(profile) = origin.icc() {
             zenpixels::icc::IccIdentification::from_icc(profile)

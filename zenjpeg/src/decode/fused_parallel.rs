@@ -23,12 +23,31 @@
 
 use crate::entropy::EntropyDecoder;
 use crate::error::{Error, Result, ScanRead};
-use crate::foundation::alloc::{checked_size_2d, try_alloc_zeroed_bytes_pref};
+use crate::foundation::alloc::{
+    checked_size_2d, try_alloc_zeroed_bytes_pref, try_clone_slice, try_with_capacity,
+};
 use crate::foundation::consts::{DCT_BLOCK_SIZE, MAX_HUFFMAN_TABLES};
 use crate::huffman::HuffmanDecodeTable;
 use crate::quant::dequantize_unzigzag_i32_into_partial;
 
-use super::idct_int::{idct_int_tiered, idct_int_tiered_libjpeg};
+use super::idct_int::{idct_int_tiered, idct_int_tiered_libjpeg, idct_int_tiered_q3};
+
+#[inline]
+fn select_fused_idct(
+    idct_method: IdctMethod,
+    is_q3: bool,
+) -> (fn(&mut [i32; 64], &mut [i16], usize, u8), bool) {
+    if is_q3 {
+        return (idct_int_tiered_q3, false);
+    }
+    let f: fn(&mut [i32; 64], &mut [i16], usize, u8) = match idct_method {
+        IdctMethod::Libjpeg | IdctMethod::Fractional | IdctMethod::Auto => idct_int_tiered_libjpeg,
+        IdctMethod::Jpegli => idct_int_tiered,
+        // Never called: LibjpegFast blocks take the fused JDCT_IFAST kernel.
+        IdctMethod::LibjpegFast => idct_int_tiered_libjpeg,
+    };
+    (f, idct_method == IdctMethod::LibjpegFast)
+}
 use super::rst_scan::compute_segments;
 #[derive(Default)]
 pub(super) struct NativeWaveScratch {
@@ -36,9 +55,27 @@ pub(super) struct NativeWaveScratch {
     pub cb: Vec<i16>,
     pub cr: Vec<i16>,
 }
-std::thread_local! {
-    // One reusable native IDCT strip per Rayon worker, shared across waves.
-    static NATIVE_WAVE_SCRATCH: core::cell::RefCell<NativeWaveScratch> = core::cell::RefCell::new(NativeWaveScratch::default());
+
+type Worker = std::sync::Mutex<NativeWaveScratch>;
+
+/// Peak owned storage beyond the output wave, including one padded
+/// MCU strip per segment slot and a pair of upsampled chroma rows.
+/// Charge each Huffman slot for the maximum symbol and fast AC tables.
+pub(super) fn wave_overhead(
+    width: usize,
+    strip_bytes: usize,
+    slots: usize,
+    segments: usize,
+) -> u64 {
+    use core::mem::size_of;
+    let huffman =
+        size_of::<Option<HuffmanDecodeTable>>() + 256 + (2 << HuffmanDecodeTable::FAST_BITS);
+    let geometry = 3 * (128 + size_of::<(usize, u8, u8)>() + 4 * size_of::<usize>());
+    (geometry
+        + 2 * MAX_HUFFMAN_TABLES * huffman
+        + 2 * segments * size_of::<usize>()
+        + slots * (strip_bytes + size_of::<Worker>())
+        + 4 * width) as u64
 }
 
 /// Max chroma strip width for stack-allocated scratch in triangle upsampling.
@@ -94,6 +131,10 @@ enum FusedKernel {
     H2v1,
     /// 4:2:0, triangle filter: extended chroma strips plus a boundary fix-up.
     Fancy,
+    /// `C2H2V2` (`2x2, 2x2, 1x1`), nearest-neighbour: only comp 2 replicated.
+    C2H2v2Box,
+    /// `C2H2V2` (`2x2, 2x2, 1x1`), triangle filter: only comp 2 upsampled + boundary fixup.
+    C2H2v2Fancy,
 }
 
 /// Warnings collected from a single segment decode.
@@ -102,6 +143,23 @@ struct SegmentWarnings {
     had_invalid_huffman: bool,
     truncation_mcu: Option<u32>,
     had_padding_error: bool,
+}
+
+impl SegmentWarnings {
+    /// Wave reads return no warnings, so under Strict a segment refuses what
+    /// fused decoding's `JpegParser::warn` would. A Strict segment never
+    /// rewinds a padding block or recovers a Huffman code, and the wave
+    /// admits a Strict scan only when a marker ends every segment, where
+    /// the bit reader pads with zero bits instead of reporting a cut. An AC
+    /// run past the block is what is left.
+    fn refuse_under_strict(&self, strict: bool) -> Result<()> {
+        if strict && self.had_ac_overflow {
+            return Err(Error::invalid_jpeg_data(
+                "AC coefficient index out of bounds",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl<'a> JpegParser<'a> {
@@ -162,6 +220,8 @@ impl<'a> JpegParser<'a> {
             }
             (ChromaLayout::H2V1, ChromaUpsampling::Triangle) => FusedKernel::H2v1,
             (ChromaLayout::H2V2, ChromaUpsampling::Triangle) => FusedKernel::Fancy,
+            (ChromaLayout::C2H2V2, ChromaUpsampling::NearestNeighbor) => FusedKernel::C2H2v2Box,
+            (ChromaLayout::C2H2V2, ChromaUpsampling::Triangle) => FusedKernel::C2H2v2Fancy,
             _ => return Ok(false),
         };
         let Some(kernel) = self.color_model.row_kernel(Layout8::Rgb, self.idct_method) else {
@@ -182,6 +242,7 @@ impl<'a> JpegParser<'a> {
         // factors; the gate admitted only shapes where that is exact.
         debug_assert!(
             num_comps == 1
+                || self.shape.chroma == ChromaLayout::C2H2V2
                 || (
                     max_h_samp / self.components[1].h_samp_factor as usize,
                     max_v_samp / self.components[1].v_samp_factor as usize
@@ -211,9 +272,26 @@ impl<'a> JpegParser<'a> {
         if rst_result.markers.is_empty() {
             return Ok(false);
         }
+        // Segments split at marker positions whatever their numbers, so a
+        // misnumbered marker that Strict refuses is left to the sequential
+        // decoder, which refuses it at the same place.
+        let rst_resyncs = super::rst_scan::misnumbered(&rst_result.markers);
+        if rst_resyncs != 0 && !self.strictness.recovers_data_errors() {
+            return Ok(false);
+        }
 
         // Compute raw segments (one per restart interval)
-        let (seg_starts, seg_ends) = compute_segments(&rst_result.markers, rst_result.entropy_end);
+        let (mut seg_starts, mut seg_ends) =
+            compute_segments(&rst_result.markers, rst_result.entropy_end, scan_data.len());
+        // A cut scan lacks the intervals after its last marker. Each gets an
+        // empty segment whose blocks decode `Truncated` and zero-fill, as the
+        // sequential decoder's do once its restart resync runs out of data;
+        // otherwise the cut segment would decode them from its padding bits.
+        let intervals = total_mcus.div_ceil(ri);
+        if seg_starts.len() < intervals {
+            seg_starts.resize(intervals, scan_data.len());
+            seg_ends.resize(intervals, scan_data.len());
+        }
         let num_raw_segments = seg_starts.len();
 
         // Compute group_stride from parallel strategy
@@ -357,6 +435,20 @@ impl<'a> JpegParser<'a> {
                 kernel,
                 stop,
             )?,
+            FusedKernel::C2H2v2Box | FusedKernel::C2H2v2Fancy => self.decode_fused_c2h2v2(
+                scan_components,
+                scan_data,
+                &seg_starts,
+                &seg_ends,
+                num_segments,
+                mcu_cols,
+                mcu_rows,
+                ri,
+                group_stride,
+                matches!(fused, FusedKernel::C2H2v2Fancy),
+                kernel,
+                stop,
+            )?,
         };
 
         // Advance position past entropy data
@@ -377,6 +469,9 @@ impl<'a> JpegParser<'a> {
         }
         if any_huff {
             self.warn(DecodeWarning::InvalidHuffmanCode)?;
+        }
+        if rst_resyncs > 0 {
+            self.warn(DecodeWarning::RestartMarkerResync { count: rst_resyncs })?;
         }
 
         self.fused_result = Some(result);
@@ -512,13 +607,7 @@ impl<'a> JpegParser<'a> {
         let strip_width = mcu_cols * 8; // padded width
 
         // Select IDCT function
-        let idct_fn: fn(&mut [i32; 64], &mut [i16], usize, u8) = match idct_method {
-            IdctMethod::Libjpeg => idct_int_tiered_libjpeg,
-            IdctMethod::Jpegli => idct_int_tiered,
-            // Never called: LibjpegFast blocks take the fused JDCT_IFAST kernel
-            // at every block site below.
-            IdctMethod::LibjpegFast => idct_int_tiered_libjpeg,
-        };
+        let (idct_fn, fast_integer) = select_fused_idct(idct_method, kernel.is_q3());
 
         // Build thread-safe Huffman tables
         let (dc_tables, ac_tables) = self.build_huffman_tables(scan_components);
@@ -582,22 +671,6 @@ impl<'a> JpegParser<'a> {
             .map(|(group_idx, rgb_chunk)| {
                 let first_raw = group_idx * group_stride;
                 let last_raw_excl = ((group_idx + 1) * group_stride).min(num_raw_segments);
-
-                // Truncated files may have fewer restart segments than expected,
-                // leaving trailing RGB chunks with no data to decode. Return empty
-                // warnings — the RGB chunk is the zero-block grey.
-                if first_raw >= num_raw_segments {
-                    // Fill with the neutral grey a zero block decodes to, so a
-                    // missing trailing segment matches the sequential path's
-                    // zero fill (it used to stay black).
-                    rgb_chunk.fill(128);
-                    return Ok(SegmentWarnings {
-                        had_ac_overflow: false,
-                        had_invalid_huffman: false,
-                        truncation_mcu: None,
-                        had_padding_error: false,
-                    });
-                }
 
                 let group_first_pixel_row = (first_raw * mcu_rows_per_ri) * 8;
 
@@ -752,7 +825,7 @@ impl<'a> JpegParser<'a> {
                                 _ => &mut cr_strip,
                             };
 
-                            if idct_method == IdctMethod::LibjpegFast {
+                            if fast_integer {
                                 super::idct_int::idct_int_ifast_zigzag(
                                     &coeffs_buf,
                                     count,
@@ -864,13 +937,7 @@ impl<'a> JpegParser<'a> {
         let c_strip_height = self.components[1].v_samp_factor as usize * 8;
 
         // Select IDCT function
-        let idct_fn: fn(&mut [i32; 64], &mut [i16], usize, u8) = match idct_method {
-            IdctMethod::Libjpeg => idct_int_tiered_libjpeg,
-            IdctMethod::Jpegli => idct_int_tiered,
-            // Never called: LibjpegFast blocks take the fused JDCT_IFAST kernel
-            // at every block site below.
-            IdctMethod::LibjpegFast => idct_int_tiered_libjpeg,
-        };
+        let (idct_fn, fast_integer) = select_fused_idct(idct_method, kernel.is_q3());
 
         let (dc_tables, ac_tables) = self.build_huffman_tables(scan_components);
 
@@ -929,21 +996,6 @@ impl<'a> JpegParser<'a> {
             .map(|(group_idx, rgb_chunk)| {
                 let first_raw = group_idx * group_stride;
                 let last_raw_excl = ((group_idx + 1) * group_stride).min(num_raw_segments);
-
-                // Truncated files may have fewer restart segments than expected,
-                // leaving trailing RGB chunks with no data to decode.
-                if first_raw >= num_raw_segments {
-                    // Fill with the neutral grey a zero block decodes to, so a
-                    // missing trailing segment matches the sequential path's
-                    // zero fill (it used to stay black).
-                    rgb_chunk.fill(128);
-                    return Ok(SegmentWarnings {
-                        had_ac_overflow: false,
-                        had_invalid_huffman: false,
-                        truncation_mcu: None,
-                        had_padding_error: false,
-                    });
-                }
 
                 let group_first_pixel_row = (first_raw * mcu_rows_per_ri) * mcu_pixel_height;
 
@@ -1095,7 +1147,7 @@ impl<'a> JpegParser<'a> {
                                     let block_py = v * 8;
                                     let strip_off = block_py * strip_stride + block_px;
 
-                                    if idct_method == IdctMethod::LibjpegFast {
+                                    if fast_integer {
                                         super::idct_int::idct_int_ifast_zigzag(
                                             &coeffs_buf,
                                             count,
@@ -1210,13 +1262,7 @@ impl<'a> JpegParser<'a> {
         let real_chroma_width = width.div_ceil(h_ratio);
 
         // Select IDCT function
-        let idct_fn: fn(&mut [i32; 64], &mut [i16], usize, u8) = match idct_method {
-            IdctMethod::Libjpeg => idct_int_tiered_libjpeg,
-            IdctMethod::Jpegli => idct_int_tiered,
-            // Never called: LibjpegFast blocks take the fused JDCT_IFAST kernel
-            // at every block site below.
-            IdctMethod::LibjpegFast => idct_int_tiered_libjpeg,
-        };
+        let (idct_fn, fast_integer) = select_fused_idct(idct_method, kernel.is_q3());
 
         // Select h2v1 upsample function (strided: real widths, padded strides).
         type UpsampleFn = fn(&[i16], usize, usize, usize, &mut [i16], usize, usize, usize);
@@ -1283,21 +1329,6 @@ impl<'a> JpegParser<'a> {
                 let first_raw = group_idx * group_stride;
                 let last_raw_excl = ((group_idx + 1) * group_stride).min(num_raw_segments);
 
-                // Truncated files may have fewer restart segments than expected,
-                // leaving trailing RGB chunks with no data to decode.
-                if first_raw >= num_raw_segments {
-                    // Fill with the neutral grey a zero block decodes to, so a
-                    // missing trailing segment matches the sequential path's
-                    // zero fill (it used to stay black).
-                    rgb_chunk.fill(128);
-                    return Ok(SegmentWarnings {
-                        had_ac_overflow: false,
-                        had_invalid_huffman: false,
-                        truncation_mcu: None,
-                        had_padding_error: false,
-                    });
-                }
-
                 let group_first_pixel_row = (first_raw * mcu_rows_per_ri) * mcu_pixel_height;
 
                 let mut coeffs_buf = [0i16; DCT_BLOCK_SIZE];
@@ -1343,26 +1374,49 @@ impl<'a> JpegParser<'a> {
                             if rgb_off + y_cols_this * 3 > rgb_chunk.len() {
                                 break;
                             }
-                            if idct_method.is_libjpeg_exact() {
-                                crate::color::ycbcr::fused_h2v1_fancy_ycbcr_row_avx2::<true>(
-                                    token,
-                                    &y_strip[y_off..y_off + y_cols_this],
-                                    &cb_strip[c_off..c_off + real_chroma_width],
-                                    &cr_strip[c_off..c_off + real_chroma_width],
-                                    &mut rgb_chunk[rgb_off..rgb_off + y_cols_this * 3],
-                                    y_cols_this,
-                                    real_chroma_width,
-                                );
-                            } else {
-                                crate::color::ycbcr::fused_h2v1_fancy_ycbcr_row_avx2::<false>(
-                                    token,
-                                    &y_strip[y_off..y_off + y_cols_this],
-                                    &cb_strip[c_off..c_off + real_chroma_width],
-                                    &cr_strip[c_off..c_off + real_chroma_width],
-                                    &mut rgb_chunk[rgb_off..rgb_off + y_cols_this * 3],
-                                    y_cols_this,
-                                    real_chroma_width,
-                                );
+                            match kernel
+                                .ycc_mode()
+                                .unwrap_or(crate::color::ycbcr::YccMode::Turbo16)
+                            {
+                                crate::color::ycbcr::YccMode::Q3 => {
+                                    crate::color::ycbcr::fused_h2v1_fancy_ycbcr_row_avx2::<
+                                        { crate::color::ycbcr::YCC_Q3 },
+                                    >(
+                                        token,
+                                        &y_strip[y_off..y_off + y_cols_this],
+                                        &cb_strip[c_off..c_off + real_chroma_width],
+                                        &cr_strip[c_off..c_off + real_chroma_width],
+                                        &mut rgb_chunk[rgb_off..rgb_off + y_cols_this * 3],
+                                        y_cols_this,
+                                        real_chroma_width,
+                                    );
+                                }
+                                crate::color::ycbcr::YccMode::Turbo16 => {
+                                    crate::color::ycbcr::fused_h2v1_fancy_ycbcr_row_avx2::<
+                                        { crate::color::ycbcr::YCC_TURBO16 },
+                                    >(
+                                        token,
+                                        &y_strip[y_off..y_off + y_cols_this],
+                                        &cb_strip[c_off..c_off + real_chroma_width],
+                                        &cr_strip[c_off..c_off + real_chroma_width],
+                                        &mut rgb_chunk[rgb_off..rgb_off + y_cols_this * 3],
+                                        y_cols_this,
+                                        real_chroma_width,
+                                    );
+                                }
+                                crate::color::ycbcr::YccMode::Zune14 => {
+                                    crate::color::ycbcr::fused_h2v1_fancy_ycbcr_row_avx2::<
+                                        { crate::color::ycbcr::YCC_ZUNE14 },
+                                    >(
+                                        token,
+                                        &y_strip[y_off..y_off + y_cols_this],
+                                        &cb_strip[c_off..c_off + real_chroma_width],
+                                        &cr_strip[c_off..c_off + real_chroma_width],
+                                        &mut rgb_chunk[rgb_off..rgb_off + y_cols_this * 3],
+                                        y_cols_this,
+                                        real_chroma_width,
+                                    );
+                                }
                             }
                             if swap_rb {
                                 crate::color::ycbcr::rgb_u8_swap_rb_inplace(
@@ -1520,7 +1574,7 @@ impl<'a> JpegParser<'a> {
                                     let block_py = v * 8;
                                     let strip_off = block_py * strip_stride + block_px;
 
-                                    if idct_method == IdctMethod::LibjpegFast {
+                                    if fast_integer {
                                         super::idct_int::idct_int_ifast_zigzag(
                                             &coeffs_buf,
                                             count,
@@ -1645,18 +1699,12 @@ impl<'a> JpegParser<'a> {
         let ext_height = c_strip_height + 2;
 
         // Select IDCT function
-        let idct_fn: fn(&mut [i32; 64], &mut [i16], usize, u8) = match idct_method {
-            IdctMethod::Libjpeg => idct_int_tiered_libjpeg,
-            IdctMethod::Jpegli => idct_int_tiered,
-            // Never called: LibjpegFast blocks take the fused JDCT_IFAST kernel
-            // at every block site below.
-            IdctMethod::LibjpegFast => idct_int_tiered_libjpeg,
-        };
+        let (idct_fn, fast_integer) = select_fused_idct(idct_method, kernel.is_q3());
 
         // Only Triangle reaches this path (NearestNeighbor uses box path).
-        // IdctMethod::Libjpeg / LibjpegFast => turbo's fixed h2v2 rounding bias (H2v2Bias).
+        // IdctMethod::Libjpeg / LibjpegFast / Fractional => turbo's fixed h2v2 rounding bias.
         type UpsampleFn = fn(&[i16], usize, usize, &mut [i16], usize, usize);
-        let upsample_fn: UpsampleFn = if idct_method.is_libjpeg_exact() {
+        let upsample_fn: UpsampleFn = if idct_method.uses_turbo_h2v2_bias() {
             super::upsample::upsample_h2v2_i16_libjpeg_turbo
         } else {
             upsample_h2v2_i16_libjpeg
@@ -1743,43 +1791,6 @@ impl<'a> JpegParser<'a> {
             .map(|(group_idx, rgb_chunk)| {
                 let first_raw = group_idx * group_stride;
                 let last_raw_excl = ((group_idx + 1) * group_stride).min(num_raw_segments);
-
-                // Truncated files may have fewer restart segments than expected,
-                // leaving trailing RGB chunks with no data to decode.
-                if first_raw >= num_raw_segments {
-                    // Fill with the neutral grey a zero block decodes to, so a
-                    // missing trailing segment matches the sequential path's
-                    // zero fill (it used to stay black).
-                    rgb_chunk.fill(128);
-                    // The zero blocks still have chroma (128) that the fixup
-                    // pass below blends into the last real segment's bottom
-                    // row and this segment's top row — exactly as the
-                    // sequential path's fancy upsampler sees them. Without
-                    // these boundaries the junction stayed unblended and the
-                    // fused output differed from sequential on the first
-                    // pixel row below the cut (#92).
-                    let expected_raw = mcu_rows.div_ceil(mcu_rows_per_ri);
-                    let boundaries: Vec<SegmentBoundary> = (first_raw
-                        ..((group_idx + 1) * group_stride).min(expected_raw))
-                        .map(|_| SegmentBoundary {
-                            first_cb_row: vec![128i16; c_strip_width],
-                            first_cr_row: vec![128i16; c_strip_width],
-                            last_cb_row: vec![128i16; c_strip_width],
-                            last_cr_row: vec![128i16; c_strip_width],
-                            first_y_row: vec![128i16; y_strip_width],
-                            last_y_row: vec![128i16; y_strip_width],
-                        })
-                        .collect();
-                    return Ok((
-                        SegmentWarnings {
-                            had_ac_overflow: false,
-                            had_invalid_huffman: false,
-                            truncation_mcu: None,
-                            had_padding_error: false,
-                        },
-                        boundaries,
-                    ));
-                }
 
                 let group_first_pixel_row = (first_raw * mcu_rows_per_ri) * mcu_pixel_height;
 
@@ -1869,7 +1880,9 @@ impl<'a> JpegParser<'a> {
                                 width,
                                 pixel_row_start,
                                 pixel_rows_this,
-                                idct_method.is_libjpeg_exact(),
+                                kernel
+                                    .ycc_mode()
+                                    .unwrap_or(crate::color::ycbcr::YccMode::Turbo16),
                                 swap_rb,
                                 cs_cb,
                                 cs_cr,
@@ -2031,7 +2044,7 @@ impl<'a> JpegParser<'a> {
                                             let block_py = v * 8;
                                             let strip_off = block_py * y_strip_width + block_px;
 
-                                            if idct_method == IdctMethod::LibjpegFast {
+                                            if fast_integer {
                                                 super::idct_int::idct_int_ifast_zigzag(
                                                     &coeffs_buf,
                                                     count,
@@ -2074,7 +2087,7 @@ impl<'a> JpegParser<'a> {
                                             let strip_off =
                                                 data_offset + block_py * c_strip_width + block_px;
 
-                                            if idct_method == IdctMethod::LibjpegFast {
+                                            if fast_integer {
                                                 super::idct_int::idct_int_ifast_zigzag(
                                                     &coeffs_buf,
                                                     count,
@@ -2360,6 +2373,120 @@ impl<'a> JpegParser<'a> {
         ))
     }
 
+    /// Single-pass fused parallel decode for `C2H2V2` (`2x2, 2x2, 1x1`) QYbr frames,
+    /// supporting both box (nearest-neighbor) and fancy (triangle + 1-channel boundary
+    /// fixup) upsampling of component 2.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_fused_c2h2v2(
+        &self,
+        scan_components: &[(usize, u8, u8)],
+        scan_data: &[u8],
+        seg_starts: &[usize],
+        seg_ends: &[usize],
+        num_segments: usize,
+        mcu_cols: usize,
+        mcu_rows: usize,
+        ri: usize,
+        group_stride: usize,
+        fancy: bool,
+        kernel: RowKernel,
+        stop: &dyn enough::Stop,
+    ) -> FusedDecodeResult {
+        let width = self.width as usize;
+        let height = self.height as usize;
+        let total_mcus = mcu_cols * mcu_rows;
+        let (dc_tables, ac_tables) = self.build_huffman_tables(scan_components);
+        let quant_tables: [&[u16; DCT_BLOCK_SIZE]; 3] = core::array::from_fn(|ci| {
+            self.quant_tables[self.components[ci].quant_table_idx as usize]
+                .as_ref()
+                .expect("quant table validated before fused decode")
+        });
+
+        let rgb_size = checked_size_2d(width, height).and_then(|s| checked_size_2d(s, 3))?;
+        let mut rgb: Vec<u8> =
+            try_alloc_zeroed_bytes_pref(self.alloc_pref, true, rgb_size, "fused C2H2V2 RGB")?;
+
+        let ctx = C2FusedContext {
+            height,
+            mcu_cols,
+            mcu_rows,
+            total_mcus,
+            ri,
+            group_stride,
+            fancy,
+            kernel,
+            full_w: mcu_cols * 16,
+            c2_w: mcu_cols * 8,
+            ext_h: if fancy { 10 } else { 8 },
+            c2_data_offset: if fancy { mcu_cols * 8 } else { 0 },
+            y_cols: width.min(mcu_cols * 16),
+            downsampled_w: width.div_ceil(2),
+            downsampled_h: height.div_ceil(2),
+            rgb_row_bytes: width * 3,
+            mcu_rows_per_ri: ri / mcu_cols,
+            scan_data,
+            seg_starts,
+            seg_ends,
+            scan_comps: scan_components,
+            dc_tables: &dc_tables,
+            ac_tables: &ac_tables,
+            quant_tables,
+            comp_h_samps: [
+                self.components[0].h_samp_factor as usize,
+                self.components[1].h_samp_factor as usize,
+                self.components[2].h_samp_factor as usize,
+            ],
+            comp_v_samps: [
+                self.components[0].v_samp_factor as usize,
+                self.components[1].v_samp_factor as usize,
+                self.components[2].v_samp_factor as usize,
+            ],
+            actual_blocks_h: [width.div_ceil(8), width.div_ceil(8), width.div_ceil(16)],
+            actual_blocks_v: [height.div_ceil(8), height.div_ceil(8), height.div_ceil(16)],
+            lenient: self.strictness.lenient_entropy_recovery(),
+            permissive_rst: self.strictness.recovers_data_errors(),
+            strict: self.strictness.is_strict(),
+        };
+
+        let seg_rgb_bytes = (ctx.mcu_rows_per_ri * group_stride * 16) * ctx.rgb_row_bytes;
+        let rgb_chunks: Vec<&mut [u8]> = rgb.chunks_mut(seg_rgb_bytes).collect();
+
+        let results: Vec<Result<(SegmentWarnings, Vec<C2Boundary>)>> = rgb_chunks
+            .into_par_iter()
+            .enumerate()
+            .map(|(group_idx, rgb_chunk)| {
+                decode_c2h2v2_segment_group(&ctx, group_idx, rgb_chunk, stop)
+            })
+            .collect();
+
+        let mut seg_boundaries = Vec::with_capacity(if fancy { seg_starts.len() } else { 0 });
+        let mut seg_warnings = Vec::with_capacity(num_segments);
+        for res in results {
+            match res {
+                Ok((w, b)) => {
+                    seg_warnings.push(Ok(w));
+                    seg_boundaries.extend(b);
+                }
+                Err(e) => seg_warnings.push(Err(e)),
+            }
+        }
+        let (any_ac, any_huff, first_trunc, any_pad) =
+            Self::aggregate_fused_warnings(seg_warnings)?;
+
+        if fancy {
+            stitch_c2h2v2_boundaries(&ctx, &seg_boundaries, &mut rgb);
+        }
+
+        Ok((
+            FusedResult(rgb),
+            any_ac,
+            any_huff,
+            first_trunc,
+            any_pad,
+            total_mcus as u32,
+        ))
+    }
+
     /// Aggregate warnings from fused decode segments.
     ///
     /// Returns aggregated warning flags. Propagates any errors from segments.
@@ -2411,8 +2538,8 @@ pub(super) struct WaveParallelState {
     pub seg_ends: Vec<usize>,
 
     // Owned Huffman tables
-    pub dc_tables: Vec<Option<HuffmanDecodeTable>>,
-    pub ac_tables: Vec<Option<HuffmanDecodeTable>>,
+    pub dc_tables: super::parser::HuffmanTables,
+    pub ac_tables: super::parser::HuffmanTables,
 
     // Per-component quant tables (indexed by component, not table slot)
     pub quant_tables: Vec<[u16; DCT_BLOCK_SIZE]>,
@@ -2446,6 +2573,7 @@ pub(super) struct WaveParallelState {
     pub shape: super::color_model::FrameShape,
     pub kernel: RowKernel,
 
+    pub(super) workers: Vec<Worker>,
     // Wave parameters
     pub wave_size: usize,
     pub num_segments: usize,
@@ -2464,20 +2592,42 @@ impl WaveParallelState {
             ChromaLayout::H2V2 => Subsampling::S420,
             ChromaLayout::H2V1 => Subsampling::S422,
             ChromaLayout::H1V2 => Subsampling::S440,
-            ChromaLayout::Gray | ChromaLayout::S444 | ChromaLayout::Other => Subsampling::S444,
+            ChromaLayout::Gray
+            | ChromaLayout::S444
+            | ChromaLayout::C2H2V2
+            | ChromaLayout::Other => Subsampling::S444,
         }
     }
-    /// Create wave state from parsed scan data and RST scan results.
-    ///
-    /// `scan_comps` is the (comp_idx, dc_table, ac_table) mapping from the SOS header.
-    #[allow(clippy::too_many_arguments)]
+    /// Allocate scratch together with the admitted wave's pixel storage.
+    /// Each segment slot can be reused even if Rayon moves it to another
+    /// thread. A strip reader that never requests planes needs no slots.
+    pub(super) fn allocate_workers(&mut self) -> Result<()> {
+        use crate::foundation::alloc::try_alloc_vec;
+        debug_assert!(self.workers.is_empty());
+        let strip_len = |i: usize| self.mcu_cols * self.comp_h_samps[i] * self.comp_v_samps[i] * 64;
+        let y = strip_len(0);
+        let c = if self.scan_comps.len() >= 3 {
+            strip_len(1)
+        } else {
+            0
+        };
+        let mut workers = try_with_capacity(self.wave_size, "native workers")?;
+        for _ in 0..self.wave_size {
+            workers.push(Worker::new(NativeWaveScratch {
+                y: try_alloc_vec(y, "native worker scratch")?,
+                cb: try_alloc_vec(c, "native worker scratch")?,
+                cr: try_alloc_vec(c, "native worker scratch")?,
+            }));
+        }
+        self.workers = workers;
+        Ok(())
+    }
+
+    /// Create wave state from parsed scan data and admitted offsets.
     pub fn new(
-        scan_data: &super::parser::ParsedScanData<'_>,
+        scan_data: &super::parser::ParsedScanData,
         seg_starts: Vec<usize>,
         seg_ends: Vec<usize>,
-        scan_comps: Vec<(usize, u8, u8)>,
-        dc_tables: Vec<Option<HuffmanDecodeTable>>,
-        ac_tables: Vec<Option<HuffmanDecodeTable>>,
         strictness: super::Strictness,
         idct_method: IdctMethod,
         kernel: RowKernel,
@@ -2507,49 +2657,58 @@ impl WaveParallelState {
         let mcu_rows_per_ri = ri / mcu_cols;
         let pixel_rows_per_seg = mcu_rows_per_ri * mcu_height;
 
-        // Build per-component quant tables (owned copies)
-        let quant_tables: Vec<[u16; DCT_BLOCK_SIZE]> = (0..num_comps)
-            .map(|ci| {
-                let qt_idx = scan_data.quant_indices[ci];
-                scan_data.quant_tables[qt_idx]
-                    .ok_or_else(|| Error::internal("missing quantization table"))
-            })
-            .collect::<Result<_>>()?;
-
-        // Per-component sampling factors
-        let comp_h_samps: Vec<usize> = (0..num_comps)
-            .map(|ci| scan_data.h_samp[ci] as usize)
-            .collect();
-        let comp_v_samps: Vec<usize> = (0..num_comps)
-            .map(|ci| scan_data.v_samp[ci] as usize)
-            .collect();
-
-        // Actual block counts for padding detection
-        let actual_blocks_h: Vec<usize> = (0..num_comps)
-            .map(|ci| {
-                let h = scan_data.h_samp[ci] as usize;
-                let comp_w = (width * h + max_h_samp - 1) / max_h_samp;
-                (comp_w + 7) / 8
-            })
-            .collect();
-        let actual_blocks_v: Vec<usize> = (0..num_comps)
-            .map(|ci| {
-                let v = scan_data.v_samp[ci] as usize;
-                let comp_h = (height * v + max_v_samp - 1) / max_v_samp;
-                (comp_h + 7) / 8
-            })
-            .collect();
-
-        let lenient = matches!(
-            strictness,
-            super::Strictness::Lenient | super::Strictness::Permissive
-        );
+        let mut scan_comps = try_with_capacity(num_comps, "wave components")?;
+        let mut quant_tables = try_with_capacity(num_comps, "wave quantization")?;
+        let mut comp_h_samps = try_with_capacity(num_comps, "wave sampling")?;
+        let mut comp_v_samps = try_with_capacity(num_comps, "wave sampling")?;
+        let mut actual_blocks_h = try_with_capacity(num_comps, "wave blocks")?;
+        let mut actual_blocks_v = try_with_capacity(num_comps, "wave blocks")?;
+        let mut dc_tables = super::parser::empty_huffman_tables()?;
+        let mut ac_tables = super::parser::empty_huffman_tables()?;
+        for i in 0..num_comps {
+            let (dc, ac) = scan_data.table_mapping[i];
+            scan_comps.push((i, dc as u8, ac as u8));
+            let dc = dc.min(MAX_HUFFMAN_TABLES - 1);
+            let ac = ac.min(MAX_HUFFMAN_TABLES - 1);
+            if dc_tables[dc].is_none() {
+                let table = scan_data.dc_tables[dc].as_ref().unwrap_or_else(|| {
+                    if dc == 0 {
+                        HuffmanDecodeTable::std_dc_luminance()
+                    } else {
+                        HuffmanDecodeTable::std_dc_chrominance()
+                    }
+                });
+                dc_tables[dc] = Some(copy_wave_table(table)?);
+            }
+            if ac_tables[ac].is_none() {
+                let table = scan_data.ac_tables[ac].as_ref().unwrap_or_else(|| {
+                    if ac == 0 {
+                        HuffmanDecodeTable::std_ac_luminance()
+                    } else {
+                        HuffmanDecodeTable::std_ac_chrominance()
+                    }
+                });
+                ac_tables[ac] = Some(copy_wave_table(table)?);
+            }
+            quant_tables.push(
+                scan_data.quant_tables[scan_data.quant_indices[i]]
+                    .ok_or_else(|| Error::internal("missing quantization table"))?,
+            );
+            let h = scan_data.h_samp[i] as usize;
+            let v = scan_data.v_samp[i] as usize;
+            comp_h_samps.push(h);
+            comp_v_samps.push(v);
+            actual_blocks_h.push((width * h).div_ceil(max_h_samp * 8));
+            actual_blocks_v.push((height * v).div_ceil(max_v_samp * 8));
+        }
+        let lenient = strictness.lenient_entropy_recovery();
         let permissive_rst = strictness.recovers_data_errors();
         let strict = strictness.is_strict();
 
         let num_segments = seg_starts.len();
 
         Ok(WaveParallelState {
+            workers: Vec::new(),
             scan_data_start: scan_data.scan_data_start,
             seg_starts,
             seg_ends,
@@ -2587,12 +2746,13 @@ impl WaveParallelState {
     /// segment writing to its corresponding chunk in `wave_buf`.
     ///
     /// Returns the number of valid pixel rows written.
-    pub fn decode_wave_box(
+    pub fn decode_wave_box<T: Send>(
         &self,
         jpeg_data: &[u8],
         seg_range_start: usize,
         seg_range_end: usize,
-        wave_buf: &mut [u8],
+        wave_buf: &mut [T],
+        render: fn(RowKernel, &[i16], &[i16], &[i16], &mut [T]),
         stop: &dyn enough::Stop,
     ) -> Result<usize> {
         let wave_count = seg_range_end - seg_range_start;
@@ -2601,52 +2761,35 @@ impl WaveParallelState {
         }
 
         let scan_data = &jpeg_data[self.scan_data_start..];
-        let rgb_row_bytes = self.width * 3;
-        let seg_rgb_bytes = self.pixel_rows_per_seg * rgb_row_bytes;
+        let row_pixels = self.width;
+        let seg_pixels = self.pixel_rows_per_seg * row_pixels;
         let total_mcus = self.mcu_cols * self.mcu_rows;
 
         let y_h = self.comp_h_samps[0];
-        let y_v = self.comp_v_samps[0];
         let y_strip_width = self.mcu_cols * y_h * 8;
-        let y_strip_height = y_v * 8;
         let c_strip_width = self.mcu_cols * self.comp_h_samps[1] * 8;
-        let c_strip_height = self.comp_v_samps[1] * 8;
 
-        let idct_fn: fn(&mut [i32; 64], &mut [i16], usize, u8) = match self.idct_method {
-            IdctMethod::Libjpeg => idct_int_tiered_libjpeg,
-            IdctMethod::Jpegli => idct_int_tiered,
-            // Never called: LibjpegFast blocks take the fused JDCT_IFAST kernel
-            // at every block site below.
-            IdctMethod::LibjpegFast => idct_int_tiered_libjpeg,
-        };
+        let (idct_fn, fast_integer) = select_fused_idct(self.idct_method, self.kernel.is_q3());
 
-        // Split wave buffer into per-segment chunks
-        let chunks: Vec<&mut [u8]> = wave_buf[..wave_count * seg_rgb_bytes]
-            .chunks_mut(seg_rgb_bytes)
-            .collect();
-
-        let seg_warnings: Vec<Result<SegmentWarnings>> = chunks
-            .into_par_iter()
+        wave_buf[..wave_count * seg_pixels]
+            .par_chunks_mut(seg_pixels)
             .enumerate()
-            .map(|(i, rgb_chunk)| {
+            .try_for_each(|(i, rgb_chunk)| {
                 let raw_idx = seg_range_start + i;
                 let seg_start = self.seg_starts[raw_idx];
                 let seg_end = self.seg_ends[raw_idx];
                 let seg_data = &scan_data[seg_start..seg_end];
 
-                let (mcu_start, mcu_end) = JpegParser::segment_mcu_range(
-                    raw_idx,
-                    self.num_segments,
-                    self.ri,
-                    1,
-                    total_mcus,
-                );
+                // One restart interval per slot. A shortened index must
+                // never extend the last slot to the remaining frame height.
+                let mcu_start = raw_idx * self.ri;
+                let mcu_end = (mcu_start + self.ri).min(total_mcus);
 
                 let mut decoder = JpegParser::setup_segment_decoder(
                     seg_data,
                     &self.scan_comps,
-                    &self.dc_tables,
-                    &self.ac_tables,
+                    &self.dc_tables[..],
+                    &self.ac_tables[..],
                     self.lenient,
                     self.permissive_rst,
                 );
@@ -2657,9 +2800,14 @@ impl WaveParallelState {
                 let mut truncation_mcu: Option<u32> = None;
                 let mut had_padding_error = false;
 
-                let mut y_strip: Vec<i16> = vec![0i16; y_strip_width * y_strip_height];
-                let mut cb_strip: Vec<i16> = vec![0i16; c_strip_width * c_strip_height];
-                let mut cr_strip: Vec<i16> = vec![0i16; c_strip_width * c_strip_height];
+                let mut worker = self.workers[i]
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let NativeWaveScratch {
+                    y: y_strip,
+                    cb: cb_strip,
+                    cr: cr_strip,
+                } = &mut *worker;
 
                 let first_mcu_row = mcu_start / self.mcu_cols;
                 let mut current_mcu_row = first_mcu_row;
@@ -2669,7 +2817,8 @@ impl WaveParallelState {
                                      y_strip: &[i16],
                                      cb_strip: &[i16],
                                      cr_strip: &[i16],
-                                     rgb_chunk: &mut [u8]| {
+                                     rgb_chunk: &mut [T]|
+                 -> Result<()> {
                     let pixel_row_start = (current_mcu_row * self.mcu_pixel_height)
                         .saturating_sub(seg_first_pixel_row);
                     let pixel_rows_this = self.mcu_pixel_height.min(
@@ -2679,20 +2828,20 @@ impl WaveParallelState {
                     let cols_this = self.width.min(y_strip_width);
 
                     for py in 0..pixel_rows_this {
+                        stop.check()?;
                         let y_off = py * y_strip_width;
                         let c_row = py / (self.max_v_samp / self.comp_v_samps[1].max(1));
                         let c_off = c_row * c_strip_width;
-                        let rgb_off = (pixel_row_start + py) * rgb_row_bytes;
-                        if rgb_off + cols_this * 3 > rgb_chunk.len() {
-                            break;
-                        }
-                        self.kernel.row_h2(
+                        let rgb_off = (pixel_row_start + py) * row_pixels;
+                        render(
+                            self.kernel,
                             &y_strip[y_off..y_off + cols_this],
                             &cb_strip[c_off..],
                             &cr_strip[c_off..],
-                            &mut rgb_chunk[rgb_off..rgb_off + cols_this * 3],
+                            &mut rgb_chunk[rgb_off..rgb_off + cols_this],
                         );
                     }
+                    Ok(())
                 };
 
                 for mcu_idx in mcu_start..mcu_end {
@@ -2701,7 +2850,7 @@ impl WaveParallelState {
                     let mcu_col = mcu_idx % self.mcu_cols;
 
                     if mcu_row != current_mcu_row {
-                        flush_mcu_row(current_mcu_row, &y_strip, &cb_strip, &cr_strip, rgb_chunk);
+                        flush_mcu_row(current_mcu_row, y_strip, cb_strip, cr_strip, rgb_chunk)?;
                         current_mcu_row = mcu_row;
                     }
 
@@ -2712,9 +2861,9 @@ impl WaveParallelState {
                         let v_samp = self.comp_v_samps[*comp_idx];
 
                         let (strip, strip_stride) = match sc_idx {
-                            0 => (&mut y_strip as &mut Vec<i16>, y_strip_width),
-                            1 => (&mut cb_strip, c_strip_width),
-                            _ => (&mut cr_strip, c_strip_width),
+                            0 => (&mut *y_strip, y_strip_width),
+                            1 => (&mut *cb_strip, c_strip_width),
+                            _ => (&mut *cr_strip, c_strip_width),
                         };
 
                         for v in 0..v_samp {
@@ -2775,7 +2924,7 @@ impl WaveParallelState {
                                 let block_py = v * 8;
                                 let strip_off = block_py * strip_stride + block_px;
 
-                                if self.idct_method == IdctMethod::LibjpegFast {
+                                if fast_integer {
                                     super::idct_int::idct_int_ifast_zigzag(
                                         &coeffs_buf,
                                         count,
@@ -2810,21 +2959,16 @@ impl WaveParallelState {
                 }
 
                 // Flush last MCU row
-                flush_mcu_row(current_mcu_row, &y_strip, &cb_strip, &cr_strip, rgb_chunk);
+                flush_mcu_row(current_mcu_row, y_strip, cb_strip, cr_strip, rgb_chunk)?;
 
-                Ok(SegmentWarnings {
+                SegmentWarnings {
                     had_ac_overflow: decoder.had_ac_overflow,
                     had_invalid_huffman: decoder.had_invalid_huffman,
                     truncation_mcu,
                     had_padding_error,
-                })
-            })
-            .collect();
-
-        // Aggregate warnings (ignore for wave mode — just propagate errors)
-        for result in seg_warnings {
-            result?;
-        }
+                }
+                .refuse_under_strict(self.strict)
+            })?;
 
         // Compute valid pixel rows
         let first_row = seg_range_start * self.pixel_rows_per_seg;
@@ -2866,31 +3010,6 @@ impl WaveParallelState {
         wave_cr: &mut [i16],
         stop: &dyn enough::Stop,
     ) -> Result<(usize, usize)> {
-        self.decode_wave_planar_impl(
-            jpeg_data,
-            seg_range_start,
-            seg_range_end,
-            wave_y,
-            wave_cb,
-            wave_cr,
-            (None, stop),
-        )
-    }
-
-    pub(super) fn decode_wave_planar_impl(
-        &self,
-        jpeg_data: &[u8],
-        seg_range_start: usize,
-        seg_range_end: usize,
-        wave_y: &mut [i16],
-        wave_cb: &mut [i16],
-        wave_cr: &mut [i16],
-        context: (
-            Option<&[std::sync::Mutex<NativeWaveScratch>]>,
-            &dyn enough::Stop,
-        ),
-    ) -> Result<(usize, usize)> {
-        let (owned_scratch, stop) = context;
         let wave_count = seg_range_end - seg_range_start;
         if wave_count == 0 {
             return Ok((0, 0));
@@ -2900,9 +3019,7 @@ impl WaveParallelState {
         let total_mcus = self.mcu_cols * self.mcu_rows;
 
         let y_h = self.comp_h_samps[0];
-        let y_v = self.comp_v_samps[0];
         let y_strip_width = self.mcu_cols * y_h * 8;
-        let y_strip_height = y_v * 8;
 
         let num_comps = self.scan_comps.len();
         let has_chroma = num_comps >= 3;
@@ -2926,13 +3043,7 @@ impl WaveParallelState {
             0
         };
 
-        let idct_fn: fn(&mut [i32; 64], &mut [i16], usize, u8) = match self.idct_method {
-            IdctMethod::Libjpeg => idct_int_tiered_libjpeg,
-            IdctMethod::Jpegli => idct_int_tiered,
-            // Never called: LibjpegFast blocks take the fused JDCT_IFAST kernel
-            // at every block site below.
-            IdctMethod::LibjpegFast => idct_int_tiered_libjpeg,
-        };
+        let (idct_fn, fast_integer) = select_fused_idct(self.idct_method, false);
 
         struct SegChunks<'a> {
             y: &'a mut [i16],
@@ -2947,19 +3058,16 @@ impl WaveParallelState {
                 let seg_end = self.seg_ends[raw_idx];
                 let seg_data = &scan_data[seg_start..seg_end];
 
-                let (mcu_start, mcu_end) = JpegParser::segment_mcu_range(
-                    raw_idx,
-                    self.num_segments,
-                    self.ri,
-                    1,
-                    total_mcus,
-                );
+                // One restart interval per slot. A shortened index must
+                // never extend the last slot to the remaining frame height.
+                let mcu_start = raw_idx * self.ri;
+                let mcu_end = (mcu_start + self.ri).min(total_mcus);
 
                 let mut decoder = JpegParser::setup_segment_decoder(
                     seg_data,
                     &self.scan_comps,
-                    &self.dc_tables,
-                    &self.ac_tables,
+                    &self.dc_tables[..],
+                    &self.ac_tables[..],
                     self.lenient,
                     self.permissive_rst,
                 );
@@ -2970,21 +3078,11 @@ impl WaveParallelState {
                 let mut truncation_mcu: Option<u32> = None;
                 let mut had_padding_error = false;
 
-                // Reusable request-owned or thread-local strip buffers
                 let NativeWaveScratch {
                     y: y_strip,
                     cb: cb_strip_buf,
                     cr: cr_strip_buf,
                 } = scratch;
-                for (v, len) in [
-                    (&mut *y_strip, y_strip_width * y_strip_height),
-                    (&mut *cb_strip_buf, c_strip_width * c_strip_height),
-                    (&mut *cr_strip_buf, c_strip_width * c_strip_height),
-                ] {
-                    v.try_reserve(len.saturating_sub(v.len()))
-                        .map_err(|_| Error::allocation_failed(len * 2, "native worker scratch"))?;
-                    v.resize(len, 0);
-                }
 
                 let first_mcu_row = mcu_start / self.mcu_cols;
                 let mut current_mcu_row = first_mcu_row;
@@ -3120,7 +3218,7 @@ impl WaveParallelState {
                                 let block_py = v * 8;
                                 let strip_off = block_py * strip_stride + block_px;
 
-                                if self.idct_method == IdctMethod::LibjpegFast {
+                                if fast_integer {
                                     super::idct_int::idct_int_ifast_zigzag(
                                         &coeffs_buf,
                                         count,
@@ -3189,15 +3287,11 @@ impl WaveParallelState {
                     had_padding_error,
                 })
             };
-            let result = if let Some(buffers) = owned_scratch {
-                let mut scratch = buffers[i]
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                decode(&mut scratch)
-            } else {
-                NATIVE_WAVE_SCRATCH.with_borrow_mut(decode)
-            };
-            result.map(|_: SegmentWarnings| ())
+            let mut scratch = self.workers[i]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let result = decode(&mut scratch);
+            result.and_then(|w: SegmentWarnings| w.refuse_under_strict(self.strict))
         };
         if has_chroma {
             wave_y[..wave_count * y_seg_samples]
@@ -3301,53 +3395,439 @@ fn flush_planar_chroma(
     }
 }
 
-/// Build Huffman table vectors from `ParsedScanData` for thread-safe parallel access.
-///
-/// Fills in default tables for any missing entries that are referenced by `scan_comps`.
-pub(super) fn build_huffman_tables_from_scan_data(
-    scan_data: &super::parser::ParsedScanData<'_>,
-    scan_comps: &[(usize, u8, u8)],
-) -> (
-    Vec<Option<HuffmanDecodeTable>>,
-    Vec<Option<HuffmanDecodeTable>>,
+/// Copy only the tables used by this scan. Both variable-size fields
+/// must be fallible, including the boxed fast AC lookup.
+fn copy_wave_table(table: &HuffmanDecodeTable) -> Result<HuffmanDecodeTable> {
+    let fast_ac = if let Some(lookup) = &table.fast_ac {
+        let copy = try_clone_slice(&lookup[..], "wave AC lookup")?;
+        Some(
+            copy.into_boxed_slice()
+                .try_into()
+                .expect("fixed-size lookup copy"),
+        )
+    } else {
+        None
+    };
+    Ok(HuffmanDecodeTable {
+        fast_ac,
+        values: try_clone_slice(&table.values, "wave symbols")?,
+        ..*table
+    })
+}
+
+/// Saved edge pixel rows of one `C2H2V2` restart segment for cross-segment
+/// fancy upsampling seam fixup.
+struct C2Boundary {
+    first_c0: Vec<i16>,
+    first_c1: Vec<i16>,
+    first_c2: Vec<i16>,
+    last_c0: Vec<i16>,
+    last_c1: Vec<i16>,
+    last_c2: Vec<i16>,
+}
+
+/// Immutable per-frame geometry and tables shared across parallel `C2H2V2` workers.
+struct C2FusedContext<'a> {
+    height: usize,
+    mcu_cols: usize,
+    mcu_rows: usize,
+    total_mcus: usize,
+    ri: usize,
+    group_stride: usize,
+    fancy: bool,
+    kernel: RowKernel,
+    full_w: usize,
+    c2_w: usize,
+    ext_h: usize,
+    c2_data_offset: usize,
+    y_cols: usize,
+    downsampled_w: usize,
+    downsampled_h: usize,
+    rgb_row_bytes: usize,
+    mcu_rows_per_ri: usize,
+    scan_data: &'a [u8],
+    seg_starts: &'a [usize],
+    seg_ends: &'a [usize],
+    scan_comps: &'a [(usize, u8, u8)],
+    dc_tables: &'a [Option<HuffmanDecodeTable>],
+    ac_tables: &'a [Option<HuffmanDecodeTable>],
+    quant_tables: [&'a [u16; DCT_BLOCK_SIZE]; 3],
+    comp_h_samps: [usize; 3],
+    comp_v_samps: [usize; 3],
+    actual_blocks_h: [usize; 3],
+    actual_blocks_v: [usize; 3],
+    lenient: bool,
+    permissive_rst: bool,
+    strict: bool,
+}
+
+/// Decode one MCU row of a `C2H2V2` restart segment into `dst_c0`/`dst_c1`/`dst_c2`.
+#[allow(clippy::too_many_arguments)]
+fn decode_c2h2v2_segment_mcu_row(
+    ctx: &C2FusedContext<'_>,
+    decoder: &mut EntropyDecoder<'_, '_>,
+    mcu_row: usize,
+    coeffs_buf: &mut [i16; DCT_BLOCK_SIZE],
+    dequant_buf: &mut [i32; DCT_BLOCK_SIZE],
+    prev_coeff_count: &mut u8,
+    truncation_mcu: &mut Option<u32>,
+    had_padding_error: &mut bool,
+    dst_c0: &mut [i16],
+    dst_c1: &mut [i16],
+    dst_c2: &mut [i16],
+) -> Result<()> {
+    for mcu_col in 0..ctx.mcu_cols {
+        let mcu_idx = mcu_row * ctx.mcu_cols + mcu_col;
+        for &(comp_idx, dc_t, ac_t) in ctx.scan_comps {
+            let h_samp = ctx.comp_h_samps[comp_idx];
+            let v_samp = ctx.comp_v_samps[comp_idx];
+            for v in 0..v_samp {
+                for h in 0..h_samp {
+                    let is_padding = mcu_col * h_samp + h >= ctx.actual_blocks_h[comp_idx]
+                        || mcu_row * v_samp + v >= ctx.actual_blocks_v[comp_idx];
+                    let padding_state = (is_padding && !ctx.strict).then(|| decoder.save_state());
+                    let count = match decoder.decode_block_into(
+                        coeffs_buf,
+                        *prev_coeff_count,
+                        comp_idx,
+                        dc_t as usize,
+                        ac_t as usize,
+                    ) {
+                        Ok(ScanRead::Value(c)) => c,
+                        Ok(ScanRead::EndOfScan | ScanRead::Truncated) => {
+                            truncation_mcu.get_or_insert(mcu_idx as u32);
+                            *coeffs_buf = [0i16; DCT_BLOCK_SIZE];
+                            1
+                        }
+                        Err(e) => {
+                            if let Some(state) = padding_state {
+                                decoder.restore_state(state);
+                                *coeffs_buf = [0i16; DCT_BLOCK_SIZE];
+                                *had_padding_error = true;
+                                *prev_coeff_count = 64;
+                                continue;
+                            }
+                            return Err(e);
+                        }
+                    };
+                    *prev_coeff_count = count;
+                    let (strip, stride, off) = if comp_idx == 0 {
+                        (
+                            &mut *dst_c0,
+                            ctx.full_w,
+                            (v * 8) * ctx.full_w + mcu_col * 16 + h * 8,
+                        )
+                    } else if comp_idx == 1 {
+                        (
+                            &mut *dst_c1,
+                            ctx.full_w,
+                            (v * 8) * ctx.full_w + mcu_col * 16 + h * 8,
+                        )
+                    } else {
+                        (
+                            &mut *dst_c2,
+                            ctx.c2_w,
+                            ctx.c2_data_offset + (v * 8) * ctx.c2_w + mcu_col * 8 + h * 8,
+                        )
+                    };
+                    if count <= 1 {
+                        dequant_buf[0] =
+                            coeffs_buf[0] as i32 * ctx.quant_tables[comp_idx][0] as i32;
+                    } else {
+                        dequantize_unzigzag_i32_into_partial(
+                            coeffs_buf,
+                            ctx.quant_tables[comp_idx],
+                            dequant_buf,
+                            count,
+                        );
+                    }
+                    idct_int_tiered_q3(dequant_buf, &mut strip[off..], stride, count);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Upsample one completed `C2H2V2` chroma strip and emit its RGB rows into `rgb_chunk`.
+#[allow(clippy::too_many_arguments)]
+fn emit_c2h2v2_fused_fancy_row(
+    ctx: &C2FusedContext<'_>,
+    group_first_pixel_row: usize,
+    mcu_row: usize,
+    c0: &[i16],
+    c1: &[i16],
+    ext_c2: &mut [i16],
+    c2_up: &mut [i16],
+    rgb_chunk: &mut [u8],
 ) {
-    let dc_tables: Vec<Option<HuffmanDecodeTable>> = (0..MAX_HUFFMAN_TABLES)
-        .map(|idx| {
-            scan_data.dc_tables[idx].clone().or_else(|| {
-                let needed = scan_comps
-                    .iter()
-                    .any(|(_, dc, _)| (*dc as usize).min(MAX_HUFFMAN_TABLES - 1) == idx);
-                if needed {
-                    Some(if idx == 0 {
-                        HuffmanDecodeTable::std_dc_luminance().clone()
-                    } else {
-                        HuffmanDecodeTable::std_dc_chrominance().clone()
-                    })
-                } else {
-                    None
-                }
-            })
-        })
-        .collect();
+    if ctx.downsampled_w < ctx.c2_w {
+        super::parser::output_helpers::edge_replicate_h_padding(
+            ext_c2,
+            ctx.downsampled_w,
+            ctx.c2_w,
+            ctx.ext_h,
+        );
+    }
+    let pixel_row_start = (mcu_row * 16).saturating_sub(group_first_pixel_row);
+    let pixel_rows_this = 16usize.min(ctx.height.saturating_sub(mcu_row * 16));
+    super::upsample::upsample_h2v2_i16_libjpeg_turbo(
+        ext_c2,
+        ctx.c2_w,
+        ctx.ext_h,
+        c2_up,
+        ctx.full_w,
+        ctx.ext_h * 2,
+    );
+    for r in 0..pixel_rows_this {
+        let s = r * ctx.full_w;
+        let c = (2 + r) * ctx.full_w;
+        let o = (pixel_row_start + r) * ctx.rgb_row_bytes;
+        ctx.kernel.row(
+            &c0[s..s + ctx.y_cols],
+            &c1[s..s + ctx.y_cols],
+            &c2_up[c..c + ctx.y_cols],
+            &mut rgb_chunk[o..o + ctx.y_cols * 3],
+        );
+    }
+}
 
-    let ac_tables: Vec<Option<HuffmanDecodeTable>> = (0..MAX_HUFFMAN_TABLES)
-        .map(|idx| {
-            scan_data.ac_tables[idx].clone().or_else(|| {
-                let needed = scan_comps
-                    .iter()
-                    .any(|(_, _, ac)| (*ac as usize).min(MAX_HUFFMAN_TABLES - 1) == idx);
-                if needed {
-                    Some(if idx == 0 {
-                        HuffmanDecodeTable::std_ac_luminance().clone()
-                    } else {
-                        HuffmanDecodeTable::std_ac_chrominance().clone()
-                    })
-                } else {
-                    None
-                }
-            })
-        })
-        .collect();
+/// Decode one rayon worker's group of `C2H2V2` restart segments into its RGB chunk.
+fn decode_c2h2v2_segment_group(
+    ctx: &C2FusedContext<'_>,
+    group_idx: usize,
+    rgb_chunk: &mut [u8],
+    stop: &dyn enough::Stop,
+) -> Result<(SegmentWarnings, Vec<C2Boundary>)> {
+    const FULL_H: usize = 16;
+    const C2_H: usize = 8;
 
-    (dc_tables, ac_tables)
+    let first_raw = group_idx * ctx.group_stride;
+    let last_raw_excl = ((group_idx + 1) * ctx.group_stride).min(ctx.seg_starts.len());
+    let group_first_pixel_row = (first_raw * ctx.mcu_rows_per_ri) * FULL_H;
+
+    let mut coeffs_buf = [0i16; DCT_BLOCK_SIZE];
+    let mut dequant_buf = [0i32; DCT_BLOCK_SIZE];
+    let mut truncation_mcu: Option<u32> = None;
+    let mut had_padding_error = false;
+    let mut had_ac_overflow = false;
+    let mut had_invalid_huffman = false;
+
+    let full_size = ctx.full_w * FULL_H;
+    let mut c0_a = vec![0i16; full_size];
+    let mut c1_a = vec![0i16; full_size];
+    let mut c2_a = vec![0i16; ctx.c2_w * ctx.ext_h];
+    let (mut c0_b, mut c1_b, mut c2_b, mut c2_up, mut boundaries) = if ctx.fancy {
+        (
+            vec![0i16; full_size],
+            vec![0i16; full_size],
+            vec![0i16; ctx.c2_w * ctx.ext_h],
+            vec![0i16; ctx.ext_h * 2 * ctx.full_w],
+            Vec::with_capacity(last_raw_excl - first_raw),
+        )
+    } else {
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
+    };
+
+    for raw_idx in first_raw..last_raw_excl {
+        stop.check()?;
+        let start_mcu = raw_idx * ctx.ri;
+        let end_mcu = (start_mcu + ctx.ri).min(ctx.total_mcus);
+        let first_mcu_row = start_mcu / ctx.mcu_cols;
+        let last_mcu_row = (end_mcu - 1) / ctx.mcu_cols;
+        let seg_mcu_rows = last_mcu_row - first_mcu_row + 1;
+
+        let seg_slice = &ctx.scan_data[ctx.seg_starts[raw_idx]..ctx.seg_ends[raw_idx]];
+        let mut decoder = EntropyDecoder::new(seg_slice);
+        decoder.set_lenient(ctx.lenient);
+        decoder.set_permissive_rst(ctx.permissive_rst);
+        for &(_ci, dc_t, ac_t) in ctx.scan_comps {
+            let dc_idx = (dc_t as usize).min(MAX_HUFFMAN_TABLES - 1);
+            let ac_idx = (ac_t as usize).min(MAX_HUFFMAN_TABLES - 1);
+            decoder.set_dc_table(
+                dc_idx,
+                ctx.dc_tables[dc_idx]
+                    .as_ref()
+                    .expect("build_huffman_tables populates needed DC table"),
+            );
+            decoder.set_ac_table(
+                ac_idx,
+                ctx.ac_tables[ac_idx]
+                    .as_ref()
+                    .expect("build_huffman_tables populates needed AC table"),
+            );
+        }
+
+        let mut boundary = C2Boundary {
+            first_c0: Vec::new(),
+            first_c1: Vec::new(),
+            first_c2: Vec::new(),
+            last_c0: Vec::new(),
+            last_c1: Vec::new(),
+            last_c2: Vec::new(),
+        };
+
+        let mut prev_coeff_count: u8 = 64;
+        for local_row in 0..seg_mcu_rows {
+            let mcu_row = first_mcu_row + local_row;
+            let (dst_c0, dst_c1, dst_c2) = if ctx.fancy {
+                (&mut c0_b, &mut c1_b, &mut c2_b)
+            } else {
+                (&mut c0_a, &mut c1_a, &mut c2_a)
+            };
+            decode_c2h2v2_segment_mcu_row(
+                ctx,
+                &mut decoder,
+                mcu_row,
+                &mut coeffs_buf,
+                &mut dequant_buf,
+                &mut prev_coeff_count,
+                &mut truncation_mcu,
+                &mut had_padding_error,
+                dst_c0,
+                dst_c1,
+                dst_c2,
+            )?;
+
+            if ctx.fancy {
+                if local_row == 0 {
+                    c2_b.copy_within(ctx.c2_w..2 * ctx.c2_w, 0);
+                    boundary.first_c0 = c0_b[..ctx.full_w].to_vec();
+                    boundary.first_c1 = c1_b[..ctx.full_w].to_vec();
+                    boundary.first_c2 = c2_b[ctx.c2_w..2 * ctx.c2_w].to_vec();
+                } else {
+                    let below_start = (C2_H + 1) * ctx.c2_w;
+                    c2_a[below_start..below_start + ctx.c2_w]
+                        .copy_from_slice(&c2_b[ctx.c2_w..2 * ctx.c2_w]);
+                    emit_c2h2v2_fused_fancy_row(
+                        ctx,
+                        group_first_pixel_row,
+                        mcu_row - 1,
+                        &c0_a,
+                        &c1_a,
+                        &mut c2_a,
+                        &mut c2_up,
+                        rgb_chunk,
+                    );
+                    let last_data = C2_H * ctx.c2_w;
+                    c2_b[..ctx.c2_w].copy_from_slice(&c2_a[last_data..last_data + ctx.c2_w]);
+                }
+                if local_row == seg_mcu_rows - 1 {
+                    let last_full = (FULL_H - 1) * ctx.full_w;
+                    let last_data = C2_H * ctx.c2_w;
+                    boundary.last_c0 = c0_b[last_full..last_full + ctx.full_w].to_vec();
+                    boundary.last_c1 = c1_b[last_full..last_full + ctx.full_w].to_vec();
+                    boundary.last_c2 = c2_b[last_data..last_data + ctx.c2_w].to_vec();
+                }
+                core::mem::swap(&mut c0_a, &mut c0_b);
+                core::mem::swap(&mut c1_a, &mut c1_b);
+                core::mem::swap(&mut c2_a, &mut c2_b);
+            } else {
+                let pixel_row_start = (mcu_row * FULL_H).saturating_sub(group_first_pixel_row);
+                let pixel_rows_this = FULL_H.min(ctx.height.saturating_sub(mcu_row * FULL_H));
+                for r in 0..pixel_rows_this {
+                    let s = r * ctx.full_w;
+                    let c = (r / 2).min(C2_H - 1) * ctx.c2_w;
+                    let o = (pixel_row_start + r) * ctx.rgb_row_bytes;
+                    ctx.kernel.row_c2_h2(
+                        &c0_a[s..s + ctx.y_cols],
+                        &c1_a[s..s + ctx.y_cols],
+                        &c2_a[c..c + ctx.c2_w],
+                        &mut rgb_chunk[o..o + ctx.y_cols * 3],
+                    );
+                }
+            }
+        }
+
+        if ctx.fancy {
+            if last_mcu_row == ctx.mcu_rows - 1 {
+                let real_rows = C2_H.min(ctx.downsampled_h.saturating_sub(last_mcu_row * C2_H));
+                if real_rows < C2_H {
+                    let last_real = ctx.c2_data_offset + (real_rows - 1) * ctx.c2_w;
+                    for pad_row in real_rows..C2_H {
+                        let dst = ctx.c2_data_offset + pad_row * ctx.c2_w;
+                        c2_a.copy_within(last_real..last_real + ctx.c2_w, dst);
+                    }
+                }
+            }
+            let below_start = (C2_H + 1) * ctx.c2_w;
+            let last_data = C2_H * ctx.c2_w;
+            c2_a.copy_within(last_data..last_data + ctx.c2_w, below_start);
+            emit_c2h2v2_fused_fancy_row(
+                ctx,
+                group_first_pixel_row,
+                last_mcu_row,
+                &c0_a,
+                &c1_a,
+                &mut c2_a,
+                &mut c2_up,
+                rgb_chunk,
+            );
+            boundaries.push(boundary);
+        }
+
+        had_ac_overflow |= decoder.had_ac_overflow;
+        had_invalid_huffman |= decoder.had_invalid_huffman;
+    }
+
+    Ok((
+        SegmentWarnings {
+            had_ac_overflow,
+            had_invalid_huffman,
+            truncation_mcu,
+            had_padding_error,
+        },
+        boundaries,
+    ))
+}
+
+/// Re-upsample the two pixel rows straddling each `C2H2V2` restart segment seam
+/// so fancy upsampling matches sequential streaming bit-for-bit.
+fn stitch_c2h2v2_boundaries(
+    ctx: &C2FusedContext<'_>,
+    seg_boundaries: &[C2Boundary],
+    rgb: &mut [u8],
+) {
+    use super::upsample::upsample_h2v2_libjpeg_row;
+    let in_w = ctx.c2_w.min(ctx.downsampled_w);
+    let mut c2_row = vec![0i16; ctx.full_w];
+    for i in 0..seg_boundaries.len().saturating_sub(1) {
+        let prev_seg = &seg_boundaries[i];
+        let next_seg = &seg_boundaries[i + 1];
+        let boundary_pixel_row = (i + 1) * ctx.mcu_rows_per_ri * 16;
+
+        // Bottom row of segment i
+        upsample_h2v2_libjpeg_row(
+            &prev_seg.last_c2[..in_w],
+            &next_seg.first_c2[..in_w],
+            &mut c2_row,
+            in_w,
+            ctx.y_cols,
+            super::upsample::H2v2Bias::for_idct_method(IdctMethod::Fractional, false),
+        );
+        let bot_off = (boundary_pixel_row - 1) * ctx.rgb_row_bytes;
+        ctx.kernel.row(
+            &prev_seg.last_c0[..ctx.y_cols],
+            &prev_seg.last_c1[..ctx.y_cols],
+            &c2_row,
+            &mut rgb[bot_off..bot_off + ctx.y_cols * 3],
+        );
+
+        // Top row of segment i+1
+        upsample_h2v2_libjpeg_row(
+            &next_seg.first_c2[..in_w],
+            &prev_seg.last_c2[..in_w],
+            &mut c2_row,
+            in_w,
+            ctx.y_cols,
+            super::upsample::H2v2Bias::for_idct_method(IdctMethod::Fractional, true),
+        );
+        let top_off = boundary_pixel_row * ctx.rgb_row_bytes;
+        ctx.kernel.row(
+            &next_seg.first_c0[..ctx.y_cols],
+            &next_seg.first_c1[..ctx.y_cols],
+            &c2_row,
+            &mut rgb[top_off..top_off + ctx.y_cols * 3],
+        );
+    }
 }

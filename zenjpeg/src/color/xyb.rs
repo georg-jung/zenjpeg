@@ -30,6 +30,7 @@
 use crate::foundation::consts::{
     XYB_NEG_OPSIN_ABSORBANCE_BIAS_CBRT, XYB_OPSIN_ABSORBANCE_BIAS, XYB_OPSIN_ABSORBANCE_MATRIX,
 };
+use crate::foundation::simd_types::MulAddTier;
 use archmage::prelude::*;
 use magetypes::simd::generic::f32x8 as GenericF32x8;
 
@@ -458,7 +459,8 @@ fn generic_linear_rgb_to_scaled_xyb<T: magetypes::simd::backends::F32x8Convert>(
     let g = f32x8::<T>::from_array_t(token, g_arr);
     let b_in = f32x8::<T>::from_array_t(token, b_arr);
 
-    // Opsin absorbance matrix (real FMA on supporting hardware)
+    // Opsin absorbance matrix. Fused multiply-adds round once on every backend,
+    // so every SIMD tier produces the same planes.
     let m00 = f32x8::<T>::splat_t(token, m[0]);
     let m01 = f32x8::<T>::splat_t(token, m[1]);
     let m02 = f32x8::<T>::splat_t(token, m[2]);
@@ -473,9 +475,9 @@ fn generic_linear_rgb_to_scaled_xyb<T: magetypes::simd::backends::F32x8Convert>(
     let neg_bias_cbrt = f32x8::<T>::splat_t(token, neg_bias_cbrt_val);
     let half = f32x8::<T>::splat_t(token, 0.5);
 
-    let mixed0 = m00.mul_add_relaxed(r, m01.mul_add_relaxed(g, m02.mul_add_relaxed(b_in, bias)));
-    let mixed1 = m10.mul_add_relaxed(r, m11.mul_add_relaxed(g, m12.mul_add_relaxed(b_in, bias)));
-    let mixed2 = m20.mul_add_relaxed(r, m21.mul_add_relaxed(g, m22.mul_add_relaxed(b_in, bias)));
+    let mixed0 = m00.mul_add_tier(r, m01.mul_add_tier(g, m02.mul_add_tier(b_in, bias)));
+    let mixed1 = m10.mul_add_tier(r, m11.mul_add_tier(g, m12.mul_add_tier(b_in, bias)));
+    let mixed2 = m20.mul_add_tier(r, m21.mul_add_tier(g, m22.mul_add_tier(b_in, bias)));
 
     let mixed0 = mixed0.max(zero);
     let mixed1 = mixed1.max(zero);
@@ -555,12 +557,9 @@ fn generic_linear_rgb_to_xyb_inplace<T: magetypes::simd::backends::F32x8Convert>
         let g = f32x8::<T>::from_array_t(token, g_arr);
         let b_in = f32x8::<T>::from_array_t(token, b_arr);
 
-        let mixed0 =
-            m00.mul_add_relaxed(r, m01.mul_add_relaxed(g, m02.mul_add_relaxed(b_in, bias)));
-        let mixed1 =
-            m10.mul_add_relaxed(r, m11.mul_add_relaxed(g, m12.mul_add_relaxed(b_in, bias)));
-        let mixed2 =
-            m20.mul_add_relaxed(r, m21.mul_add_relaxed(g, m22.mul_add_relaxed(b_in, bias)));
+        let mixed0 = m00.mul_add_tier(r, m01.mul_add_tier(g, m02.mul_add_tier(b_in, bias)));
+        let mixed1 = m10.mul_add_tier(r, m11.mul_add_tier(g, m12.mul_add_tier(b_in, bias)));
+        let mixed2 = m20.mul_add_tier(r, m21.mul_add_tier(g, m22.mul_add_tier(b_in, bias)));
 
         let mixed0 = mixed0.max(zero);
         let mixed1 = mixed1.max(zero);
@@ -1086,16 +1085,21 @@ where
     let one = GenericF32x8::splat_t(token, 1.0);
     let a = GenericF32x8::blend(linear.simd_le(zero), zero, linear.min(one));
     let x = a.sqrt();
-    let splat = |v: f32| GenericF32x8::splat_t(token, v);
-    let mut yp = splat(p[4]);
-    let mut yq = splat(q[4]);
+    // Avoid closures inside #[attune]/#[target_feature] helpers: closures do not
+    // inherit target features on x86_64 and prevent LLVM from inlining SIMD ops.
+    let mut yp = GenericF32x8::splat_t(token, p[4]);
+    let mut yq = GenericF32x8::splat_t(token, q[4]);
     for i in (0..4).rev() {
-        yp = yp.mul_add_fused(x, splat(p[i]));
-        yq = yq.mul_add_fused(x, splat(q[i]));
+        yp = yp.mul_add_fused(x, GenericF32x8::splat_t(token, p[i]));
+        yq = yq.mul_add_fused(x, GenericF32x8::splat_t(token, q[i]));
     }
     let power = yp / yq;
-    let toe = a * splat(12.92);
-    let result = GenericF32x8::blend(a.simd_le(splat(0.003_041_282_6)), toe, power);
+    let toe = a * GenericF32x8::splat_t(token, 12.92);
+    let result = GenericF32x8::blend(
+        a.simd_le(GenericF32x8::splat_t(token, 0.003_041_282_6)),
+        toe,
+        power,
+    );
     let result = GenericF32x8::blend(a.simd_ge(one), one, result);
     // Scalar clamp retains NaN, unlike a backend's min/max instructions.
     GenericF32x8::blend(linear.simd_eq(linear), result, linear)
@@ -1111,11 +1115,16 @@ where
 {
     let zero = GenericF32x8::splat_t(token, 0.0);
     let scale = GenericF32x8::splat_t(token, 255.0);
-    let conv = |c: GenericF32x8<T>| {
-        let s = linear_to_srgb_v8(token, c);
-        GenericF32x8::blend(s.simd_eq(s), s, zero) * scale
-    };
-    [conv(rgb[0]), conv(rgb[1]), conv(rgb[2])]
+    // Keep channels unrolled instead of wrapping in a closure (which cannot
+    // inline into #[attune]/#[target_feature] callers on x86_64).
+    let s0 = linear_to_srgb_v8(token, rgb[0]);
+    let s1 = linear_to_srgb_v8(token, rgb[1]);
+    let s2 = linear_to_srgb_v8(token, rgb[2]);
+    [
+        GenericF32x8::blend(s0.simd_eq(s0), s0, zero) * scale,
+        GenericF32x8::blend(s1.simd_eq(s1), s1, zero) * scale,
+        GenericF32x8::blend(s2.simd_eq(s2), s2, zero) * scale,
+    ]
 }
 
 /// Core SIMD kernel: 8 lanes of scaled-XYB planes → linear RGB f32x8.
@@ -1221,15 +1230,25 @@ fn xyb_planes_to_srgb_u8_impl(
     let (b, tail_b) = plane2.as_chunks::<8>();
     let (dst, tail_dst) = rgb.as_chunks_mut::<24>();
     for (((x, y), b), out) in x.iter().zip(y).zip(b).zip(dst) {
+        // Plain array literal: `array::map` uses a closure that cannot inline
+        // SIMD loads into this #[attune]/#[target_feature] function on x86_64.
         xyb_rgb8_block(
             token,
-            [x, y, b].map(|p| GenericF32x8::load_t(token, p)),
+            [
+                GenericF32x8::load_t(token, x),
+                GenericF32x8::load_t(token, y),
+                GenericF32x8::load_t(token, b),
+            ],
             out,
         );
     }
     if !tail_dst.is_empty() {
         // Use the same inverse and transfer even when a row ends mid-vector.
-        let planes = [tail_x, tail_y, tail_b].map(|p| GenericF32x8::load_padded_t(token, p, 0.0));
+        let planes = [
+            GenericF32x8::load_padded_t(token, tail_x, 0.0),
+            GenericF32x8::load_padded_t(token, tail_y, 0.0),
+            GenericF32x8::load_padded_t(token, tail_b, 0.0),
+        ];
         let mut out = [0; 24];
         xyb_rgb8_block(token, planes, &mut out);
         tail_dst.copy_from_slice(&out[..tail_dst.len()]);

@@ -35,12 +35,19 @@ pub(crate) struct StreamingEncoderBuilder {
     pub(crate) use_xyb: bool,
     /// XYB B-channel layout (BQuarter or Full). Ignored when `use_xyb` is false.
     pub(crate) xyb_subsampling: super::encoder_types::XybSubsampling,
+    /// QYbr constant-luminance opponent color space mode.
+    pub(crate) use_qybr: bool,
+    /// QYbr By-channel layout (`ByQuarter` or `Full`). Ignored when `use_qybr` is false.
+    pub(crate) qybr_subsampling: super::encoder_types::QYbrSubsampling,
     /// RGB passthrough mode (issue #185): no color transform, 4:4:4,
     /// component IDs 'R','G','B' + Adobe APP14 transform=0. Mutually
     /// exclusive with `use_xyb`.
     pub(crate) use_rgb: bool,
     /// Write only Y (see `ComputedConfig::gray_output`).
     pub(crate) gray_output: bool,
+    /// Rows hold interleaved Y, Cb, Cr (0-255, chroma centred on 128) in the
+    /// sample type of `pixel_format` (Rgb: u8, RgbF32: f32), stored as given.
+    pub(crate) ycbcr_input: bool,
     /// Enable mozjpeg-style overshoot deringing (on by default)
     pub(crate) deringing: bool,
     /// Enable adaptive quantization. On by default.
@@ -52,8 +59,8 @@ pub(crate) struct StreamingEncoderBuilder {
     /// path byte-identical to feature-disabled output. Populated from
     /// [`crate::encode::encoder_config::EncoderConfig::resolve_boundary_rd`].
     ///
-    /// Only present when the crate is built with `--features boundary-rd`.
-    #[cfg(feature = "boundary-rd")]
+    /// Only present when the crate is built with `--features __boundary-rd`.
+    #[cfg(feature = "__boundary-rd")]
     pub(crate) boundary_rd_flat: Option<super::strip::BoundaryRdFlat>,
     /// Allow 16-bit quantization tables (default: false)
     pub(crate) allow_16bit_quant_tables: bool,
@@ -71,6 +78,8 @@ pub(crate) struct StreamingEncoderBuilder {
     pub(crate) trellis_rdo: super::trellis::TrellisRdoMode,
     /// Tiny-file optimization mode (default: Auto).
     pub(crate) tiny_file_mode: TinyFileMode,
+    /// QYbr ICC profile selection mode (default: Auto).
+    pub(crate) qybr_icc_profile: super::encoder_types::QYbrIccProfile,
     /// Exact smallest-entropy selection (ProgressiveScanMode::Smallest).
     pub(crate) smallest_scan: bool,
     /// Restart interval the SEQUENTIAL candidates use under Smallest —
@@ -95,15 +104,18 @@ impl StreamingEncoderBuilder {
             restart_interval: 0,
             use_xyb: false,
             xyb_subsampling: super::encoder_types::XybSubsampling::BQuarter,
+            use_qybr: false,
+            qybr_subsampling: super::encoder_types::QYbrSubsampling::ByQuarter,
             use_rgb: false,
             gray_output: false,
+            ycbcr_input: false,
             deringing: true,
             aq_enabled: true,
             aq_mode: AqMode::default(),
             // Boundary-RD defaults to `None` (feature off). When the public
             // config sets `BoundaryRd::On`, the byte_encoders bridge fills
             // this in via `.with_boundary_rd_flat(Some(...))`.
-            #[cfg(feature = "boundary-rd")]
+            #[cfg(feature = "__boundary-rd")]
             boundary_rd_flat: None,
             allow_16bit_quant_tables: false,
             force_sof1: false,
@@ -113,6 +125,7 @@ impl StreamingEncoderBuilder {
             trellis: None,
             trellis_rdo: super::trellis::TrellisRdoMode::Legacy,
             tiny_file_mode: TinyFileMode::default(),
+            qybr_icc_profile: super::encoder_types::QYbrIccProfile::default(),
             smallest_scan: false,
             smallest_seq_restart_interval: 0,
         }
@@ -233,6 +246,20 @@ impl StreamingEncoderBuilder {
         self
     }
 
+    /// Enables QYbr constant-luminance opponent color space encoding.
+    #[must_use]
+    pub(crate) fn use_qybr(mut self, enable: bool) -> Self {
+        self.use_qybr = enable;
+        self
+    }
+
+    /// Sets the QYbr By-channel subsampling layout. Ignored unless `use_qybr` is set.
+    #[must_use]
+    pub(crate) fn qybr_subsampling(mut self, sub: super::encoder_types::QYbrSubsampling) -> Self {
+        self.qybr_subsampling = sub;
+        self
+    }
+
     /// Enables RGB passthrough encoding (no color transformation).
     ///
     /// Channels are stored verbatim as JPEG components R, G, B at 4:4:4,
@@ -242,6 +269,13 @@ impl StreamingEncoderBuilder {
     #[must_use]
     pub(crate) fn use_rgb(mut self, enable: bool) -> Self {
         self.use_rgb = enable;
+        self
+    }
+
+    /// Rows are pre-converted YCbCr (see the `ycbcr_input` field).
+    #[must_use]
+    pub(crate) fn ycbcr_input(mut self, enable: bool) -> Self {
+        self.ycbcr_input = enable;
         self
     }
 
@@ -286,8 +320,8 @@ impl StreamingEncoderBuilder {
     /// the feature-disabled encode. `Some(flat)` installs the supplied
     /// resolved knobs into the strip processor.
     ///
-    /// Only available when the crate is built with `--features boundary-rd`.
-    #[cfg(feature = "boundary-rd")]
+    /// Only available when the crate is built with `--features __boundary-rd`.
+    #[cfg(feature = "__boundary-rd")]
     #[must_use]
     pub(crate) fn boundary_rd_flat(mut self, flat: Option<super::strip::BoundaryRdFlat>) -> Self {
         self.boundary_rd_flat = flat;
@@ -352,6 +386,16 @@ impl StreamingEncoderBuilder {
         self
     }
 
+    /// Sets the QYbr ICC profile selection mode (default: [`QYbrIccProfile::Auto`]).
+    #[must_use]
+    pub(crate) fn qybr_icc_profile(
+        mut self,
+        profile: super::encoder_types::QYbrIccProfile,
+    ) -> Self {
+        self.qybr_icc_profile = profile;
+        self
+    }
+
     // Shared by planning and startup. No native pixel/coefficients allocation.
     pub(crate) fn validate_input(&mut self) -> Result<()> {
         use crate::error::Error;
@@ -376,10 +420,22 @@ impl StreamingEncoderBuilder {
             ));
         }
 
+        if self.ycbcr_input && (self.use_xyb || self.use_qybr || self.use_rgb) {
+            return Err(Error::invalid_config(
+                "pre-converted YCbCr input requires YCbCr color mode".into(),
+            ));
+        }
+
+        if self.use_xyb && self.use_qybr {
+            return Err(Error::invalid_config(
+                "XYB mode and QYbr mode are mutually exclusive".into(),
+            ));
+        }
+
         if self.use_rgb {
-            if self.use_xyb {
+            if self.use_xyb || self.use_qybr {
                 return Err(Error::invalid_config(
-                    "RGB passthrough mode and XYB mode are mutually exclusive".into(),
+                    "RGB passthrough mode and XYB/QYbr mode are mutually exclusive".into(),
                 ));
             }
             if self.subsampling != Subsampling::S444 {
@@ -410,6 +466,7 @@ impl StreamingEncoderBuilder {
         self.aq_enabled
             && self.aq_mode == super::encoder_types::AqMode::Zen
             && !self.use_xyb
+            && !self.use_qybr
             && !self.use_rgb
             && !self.pixel_format.is_grayscale()
             && !self.gray_output
@@ -427,6 +484,7 @@ impl StreamingEncoderBuilder {
             && !custom_needs_rdo
             && self.mode != JpegMode::Progressive
             && !self.use_xyb
+            && !self.use_qybr
             && !self.use_rgb
     }
 
@@ -436,12 +494,14 @@ impl StreamingEncoderBuilder {
         if !self.streams_output() {
             return Ok(None);
         }
-        let layout = LayoutParams::new_xyb(
+        let layout = LayoutParams::new_full(
             self.width as usize,
             self.height as usize,
             self.subsampling,
             self.use_xyb,
             self.xyb_subsampling,
+            self.use_qybr,
+            self.qybr_subsampling,
         );
         let pending_strips = if self.has_extra_aq_lookahead() { 3 } else { 2 };
         Ok(Some((pending_strips * layout.strip_height - 1) as u32))
@@ -450,18 +510,6 @@ impl StreamingEncoderBuilder {
     /// Starts a streaming encoder for row-by-row input.
     pub(crate) fn start(self) -> Result<StreamingEncoder> {
         StreamingEncoder::from_builder(self)
-    }
-
-    /// Convenience: set `HuffmanStrategy::Optimize` or `HuffmanStrategy::Fixed`.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn optimize_huffman(mut self, enable: bool) -> Self {
-        self.huffman = if enable {
-            HuffmanStrategy::Optimize
-        } else {
-            HuffmanStrategy::Fixed
-        };
-        self
     }
 
     /// Convenience: wrap a `HuffmanTableSet` in `HuffmanStrategy::Custom`.
@@ -504,12 +552,14 @@ impl StreamingEncoderBuilder {
     /// to correctly handle XYB mode (strip_height=16, v_samp=2).
     #[must_use]
     pub(crate) fn estimate_memory_usage(&self) -> usize {
-        let lp = LayoutParams::new_xyb(
+        let lp = LayoutParams::new_full(
             self.width as usize,
             self.height as usize,
             self.subsampling,
             self.use_xyb,
             self.xyb_subsampling,
+            self.use_qybr,
+            self.qybr_subsampling,
         );
 
         let y_block_count = lp.total_y_blocks;
@@ -558,7 +608,7 @@ impl StreamingEncoderBuilder {
             let raw_blocks = y_block_count
                 + if is_color {
                     c_block_count
-                        + if lp.use_xyb {
+                        + if lp.has_c2_plane() {
                             lp.b_blocks_w * lp.b_blocks_h
                         } else {
                             c_block_count
@@ -601,12 +651,14 @@ impl StreamingEncoderBuilder {
     /// to correctly handle XYB mode.
     #[must_use]
     pub(crate) fn estimate_memory_ceiling(&self) -> usize {
-        let lp = LayoutParams::new_xyb(
+        let lp = LayoutParams::new_full(
             self.width as usize,
             self.height as usize,
             self.subsampling,
             self.use_xyb,
             self.xyb_subsampling,
+            self.use_qybr,
+            self.qybr_subsampling,
         );
 
         // Use padded dimensions for ceiling (worst case)
@@ -686,5 +738,57 @@ impl StreamingEncoderBuilder {
 
         // Add 5% allocator overhead ceiling
         subtotal + subtotal / 20
+    }
+}
+
+#[cfg(test)]
+mod qybr_validation_tests {
+    use super::*;
+
+    #[test]
+    fn qybr_builder_validation_and_lookahead() {
+        let mut b_ok = StreamingEncoderBuilder::new(64, 64);
+        b_ok.ycbcr_input = true;
+        assert!(b_ok.validate_input().is_ok());
+
+        let mut b_xyb = StreamingEncoderBuilder::new(64, 64);
+        b_xyb.ycbcr_input = true;
+        b_xyb.use_xyb = true;
+        assert!(b_xyb.validate_input().is_err());
+
+        let mut b = StreamingEncoderBuilder::new(64, 64);
+        b.ycbcr_input = true;
+        b.use_qybr = true;
+        assert!(b.validate_input().is_err());
+
+        let mut b_rgb_ycc = StreamingEncoderBuilder::new(64, 64);
+        b_rgb_ycc.ycbcr_input = true;
+        b_rgb_ycc.use_rgb = true;
+        assert!(b_rgb_ycc.validate_input().is_err());
+
+        let mut b2 = StreamingEncoderBuilder::new(64, 64);
+        b2.use_xyb = true;
+        b2.use_qybr = true;
+        assert!(b2.validate_input().is_err());
+
+        let mut b_rgb_xyb = StreamingEncoderBuilder::new(64, 64);
+        b_rgb_xyb.use_rgb = true;
+        b_rgb_xyb.use_xyb = true;
+        assert!(b_rgb_xyb.validate_input().is_err());
+
+        let mut b3 = StreamingEncoderBuilder::new(64, 64);
+        b3.use_rgb = true;
+        b3.use_qybr = true;
+        assert!(b3.validate_input().is_err());
+
+        let mut b4 = StreamingEncoderBuilder::new(64, 64);
+        b4.use_qybr = true;
+        b4.subsampling = Subsampling::S444;
+        assert!(!b4.has_extra_aq_lookahead());
+        b4.mode = JpegMode::Progressive;
+        b4.trellis = Some(crate::encode::trellis::TrellisConfig::default());
+        b4.trellis_rdo = crate::encode::trellis::TrellisRdoMode::EmpiricalFast;
+        assert!(b4.estimate_memory_usage() > 0);
+        assert!(b4.estimate_memory_ceiling() > 0);
     }
 }

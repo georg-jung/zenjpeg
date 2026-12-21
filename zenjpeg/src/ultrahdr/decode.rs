@@ -533,7 +533,7 @@ pub(crate) fn base_color(icc: Option<&[u8]>) -> Result<(Primaries, Transfer)> {
     let Some(icc) = icc else {
         return Ok((Primaries::Bt709, Transfer::Srgb));
     };
-    if crate::color::icc::is_xyb_profile(icc) {
+    if crate::color::icc::is_xyb_profile(icc) || crate::color::icc::is_qybr_profile(icc) {
         return Ok((Primaries::Bt709, Transfer::Srgb));
     }
     zenpixels::icc::IccIdentification::from_icc(icc)
@@ -557,6 +557,7 @@ pub(crate) fn prepare_base_pixels_with_stop(
 ) -> Result<PixelBuf> {
     let Some(icc) = icc else { return Ok(pixels) };
     if crate::color::icc::is_xyb_profile(icc)
+        || crate::color::icc::is_qybr_profile(icc)
         || zenpixels::icc::IccIdentification::from_icc_substitutable(icc).is_some()
     {
         return Ok(pixels);
@@ -645,7 +646,7 @@ pub(crate) fn decode_gainmap_jpeg_with_stop(
         // conversion"); those fall through to the RGB path below, but
         // cancellation must always propagate immediately.
         match Decoder::new()
-            .output_format(JpegPixelFormat::Gray)
+            .with_output(JpegPixelFormat::Gray)
             .auto_orient(false)
             .decode(jpeg_data, stop)
         {
@@ -669,7 +670,7 @@ pub(crate) fn decode_gainmap_jpeg_with_stop(
     }
 
     let decoded = Decoder::new()
-        .output_format(JpegPixelFormat::Rgb)
+        .with_output(JpegPixelFormat::Rgb)
         .auto_orient(false)
         .decode(jpeg_data, stop)?;
     let width = decoded.width();
@@ -1192,7 +1193,7 @@ mod tests {
 
         // decode_result_to_pixel_buffer covers Rgba, Gray, and unsupported output formats.
         let dec_rgba = Decoder::new()
-            .output_format(JpegPixelFormat::Rgba)
+            .with_output(JpegPixelFormat::Rgba)
             .decode(&plain_sdr, Unstoppable)
             .unwrap();
         let buf_rgba = decode_result_to_pixel_buffer(dec_rgba).unwrap();
@@ -1202,16 +1203,28 @@ mod tests {
             .encode_bytes(&[128u8; 16], 4, 4, crate::encoder::PixelLayout::Gray8Srgb)
             .unwrap();
         let dec_gray = Decoder::new()
-            .output_format(JpegPixelFormat::Gray)
+            .with_output(JpegPixelFormat::Gray)
             .decode(&gray_jpeg, Unstoppable)
             .unwrap();
         let buf_gray = decode_result_to_pixel_buffer(dec_gray).unwrap();
         assert_eq!(buf_gray.format().layout(), SampleLayout::GRAY8);
 
-        // base_color maps XYB ICC profiles to BT.709 / sRGB.
+        // base_color and prepare_base_pixels map XYB and QYbr ICC profiles to BT.709 / sRGB.
         assert_eq!(
             base_color(Some(&crate::foundation::consts::XYB_ICC_PROFILE)).unwrap(),
             (Primaries::Bt709, Transfer::Srgb)
         );
+        assert_eq!(
+            base_color(Some(&crate::foundation::consts::QYBR_ICC_PROFILE)).unwrap(),
+            (Primaries::Bt709, Transfer::Srgb)
+        );
+        let sdr = PixelBuf::new(4, 4, zenpixels::PixelFormat::RGB8_SRGB).unwrap();
+        let prepared = prepare_base_pixels_with_stop(
+            sdr,
+            Some(&crate::foundation::consts::QYBR_ICC_PROFILE),
+            &Unstoppable,
+        )
+        .unwrap();
+        assert_eq!(prepared.width(), 4);
     }
 }

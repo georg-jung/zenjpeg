@@ -9,7 +9,6 @@
 //! Run: cargo test --release -p zenjpeg --test issue7_repro -- --nocapture
 
 use enough::Unstoppable;
-use zenjpeg::color::icc::TargetColorSpace;
 use zenjpeg::decode::{ChromaUpsampling, Decoder, IdctMethod};
 
 /// 4:2:0 JPEG from codec-corpus for triangle upsampling regression testing.
@@ -171,7 +170,10 @@ fn issue7_libjpeg_idct_delta() {
     let (mw, mh, moz_pixels) = decode_mozjpeg(&jpeg);
 
     let result = Decoder::new()
-        .idct_method(IdctMethod::Libjpeg)
+        .with_output(zenjpeg::decoder::Output::Source {
+            format: zenjpeg::decoder::Rows::Rgb8,
+            via: zenjpeg::decoder::Reconstruction::Integer(IdctMethod::Libjpeg),
+        })
         .decode(&jpeg, Unstoppable)
         .expect("zenjpeg decode failed");
     let zen_pixels = result.into_pixels_u8().expect("u8 pixels");
@@ -243,52 +245,6 @@ fn issue7_scanline_reader_path() {
     );
 }
 
-/// Test with correct_color(Some(Srgb)) — explicit ICC color correction.
-/// This was the likely original cause: ICC transform being applied
-/// when both sides should be sRGB-to-sRGB (identity).
-#[test]
-fn issue7_with_icc_enabled() {
-    let jpeg = fetch_test_image();
-
-    let (mw, mh, moz_pixels) = decode_mozjpeg(&jpeg);
-
-    // Decode with correct_color(Some(Srgb)) — explicit ICC color correction
-    let result = Decoder::new()
-        .correct_color(Some(TargetColorSpace::Srgb))
-        .chroma_upsampling(ChromaUpsampling::Triangle)
-        .decode(&jpeg, Unstoppable)
-        .expect("decode failed");
-    let w = result.width();
-    let h = result.height();
-    let zen_pixels = result.into_pixels_u8().expect("u8 pixels");
-
-    assert_eq!((w, h), (mw, mh), "dimension mismatch");
-
-    compare_pixels(
-        "zen-compat-icc",
-        &zen_pixels,
-        "mozjpeg",
-        &moz_pixels,
-        mw,
-        mh,
-    );
-
-    let mut max_delta = 0i32;
-    for i in 0..zen_pixels.len().min(moz_pixels.len()) {
-        let d = (zen_pixels[i] as i32 - moz_pixels[i] as i32).abs();
-        max_delta = max_delta.max(d);
-    }
-
-    println!("\nTriangle + correct_color max delta vs mozjpeg: {max_delta}");
-    // With ICC enabled and sRGB profile, should still be small
-    // but if CMS is not compiled in, correct_color has no effect
-    if max_delta > 2 {
-        eprintln!(
-            "WARNING: correct_color(Srgb) produces delta={max_delta} — CMS transform may be the cause"
-        );
-    }
-}
-
 /// Test the coefficient/buffered decode path (force via output_target).
 #[test]
 fn issue7_coefficient_path() {
@@ -301,7 +257,10 @@ fn issue7_coefficient_path() {
     // Force coefficient path by requesting f32 output
     let result = Decoder::new()
         .chroma_upsampling(ChromaUpsampling::Triangle)
-        .output_target(OutputTarget::SrgbF32)
+        .with_output(zenjpeg::decoder::Output::Pixels {
+            format: None,
+            target: OutputTarget::SrgbF32,
+        })
         .decode(&jpeg, Unstoppable)
         .expect("decode failed");
     let w = result.width();
@@ -347,7 +306,10 @@ fn issue7_dequant_bias_path() {
 
     // Decode with dequant_bias — forces f32 IDCT
     let result = Decoder::new()
-        .dequant_bias(true)
+        .with_output(zenjpeg::decoder::Output::Pixels {
+            format: None,
+            target: zenjpeg::decoder::OutputTarget::SrgbF32Precise,
+        })
         .chroma_upsampling(ChromaUpsampling::Triangle)
         .decode(&jpeg, Unstoppable)
         .expect("decode failed");

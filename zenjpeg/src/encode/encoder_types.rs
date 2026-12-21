@@ -242,6 +242,13 @@ pub enum ColorMode {
     /// Computed internally from linear RGB input.
     Xyb { subsampling: XybSubsampling },
 
+    /// QYbr constant-luminance opponent color space.
+    ///
+    /// Codes sRGB into `[Y_cl, Rg, By]` in an untransformed standard 8-bit JPEG
+    /// (`APP14 transform=0`, component IDs `'R','G','B'`) with an embedded
+    /// sRGB QYbr ICC v4 profile for standard decoder compatibility.
+    QYbr { subsampling: QYbrSubsampling },
+
     /// Single-channel grayscale.
     Grayscale,
 
@@ -274,7 +281,7 @@ impl ColorMode {
     pub(crate) fn allows_jfif(self) -> bool {
         match self {
             ColorMode::YCbCr { .. } | ColorMode::Grayscale => true,
-            ColorMode::Rgb | ColorMode::Xyb { .. } => false,
+            ColorMode::Rgb | ColorMode::Xyb { .. } | ColorMode::QYbr { .. } => false,
         }
     }
 }
@@ -359,6 +366,60 @@ pub enum XybSubsampling {
     BQuarter,
 }
 
+/// QYbr component subsampling.
+///
+/// Like XYB, `Y_cl` (luma) and `Rg` (red-green) stay full resolution even in
+/// subsampled mode — only `By` (blue-yellow) is reduced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum QYbrSubsampling {
+    /// `Y_cl`, `Rg`, `By` all at full resolution (1x1, 1x1, 1x1)
+    Full,
+    /// `Y_cl` and `Rg` full, `By` at quarter resolution (2x2, 2x2, 1x1)
+    #[default]
+    ByQuarter,
+}
+
+/// Controls which sRGB ICC v4 profile is embedded in QYbr JPEGs.
+///
+/// External standard decoders (`libjpeg-turbo` + `lcms2` / `moxcms` / browsers)
+/// convert QYbr pixels back to sRGB through this embedded profile. `zenjpeg`
+/// recognizes both profiles by exact byte equality and decodes natively using
+/// the exact quadratic inverse in `Q.3` SIMD.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum QYbrIccProfile {
+    /// Select automatically by image pixel count (default):
+    /// embeds the compact 1,292-byte (`4×9×7` CLUT) profile below 400,000 pixels
+    /// and the accurate 2,024-byte (`5×11×9` CLUT) profile at or above 400,000 pixels.
+    #[default]
+    Auto,
+    /// Always embed the compact 1,292-byte (`4×9×7` CLUT) profile.
+    Compact,
+    /// Always embed the accurate 2,024-byte (`5×11×9` CLUT) profile.
+    Accurate,
+}
+
+impl QYbrIccProfile {
+    /// Resolve the embedded ICC profile bytes for an image of `width × height`.
+    #[must_use]
+    pub const fn resolve(self, width: u32, height: u32) -> &'static [u8] {
+        match self {
+            Self::Auto => {
+                if (width as u64).saturating_mul(height as u64)
+                    >= crate::foundation::consts::QYBR_ICC_ACCURATE_MIN_PIXELS
+                {
+                    &crate::foundation::consts::QYBR_ICC_PROFILE_ACCURATE
+                } else {
+                    &crate::foundation::consts::QYBR_ICC_PROFILE
+                }
+            }
+            Self::Compact => &crate::foundation::consts::QYBR_ICC_PROFILE,
+            Self::Accurate => &crate::foundation::consts::QYBR_ICC_PROFILE_ACCURATE,
+        }
+    }
+}
+
 /// Chroma downsampling algorithm for RGB->YCbCr conversion.
 ///
 /// **Only applies to RGB/RGBX input.** Ignored for grayscale, YCbCr, and planar input.
@@ -428,9 +489,13 @@ pub enum PixelLayout {
     GrayF32Linear,
 
     // === Pre-converted YCbCr (skip RGB->YCbCr conversion) ===
-    /// YCbCr interleaved, 3 bytes/pixel, u8
+    /// YCbCr interleaved, 3 bytes/pixel, u8: JPEG's full-range BT.601
+    /// samples (Y 0-255, Cb and Cr centred on 128), stored without
+    /// conversion. Requires YCbCr color mode.
     YCbCr8,
-    /// YCbCr interleaved, 12 bytes/pixel, f32
+    /// YCbCr interleaved, 12 bytes/pixel, f32, in the same 0-255 range as
+    /// `YCbCr8`. Samples are clamped to 0..=255.5 (Cb and Cr of 8-bit RGB
+    /// reach 255.5), and NaN reads as 0.
     YCbCrF32,
 }
 
@@ -523,7 +588,9 @@ impl PixelLayout {
 /// Planar YCbCr data for a strip of rows.
 ///
 /// Each stride counts f32 samples. Supply full-range BT.601 JPEG code values
-/// with 128 subtracted from Y, Cb and Cr (nominally −128 to 127).
+/// with 128 subtracted from Y, Cb and Cr (nominally −128 to 127). Samples
+/// are clamped to −128..=127.5, the range conversion of 8-bit RGB produces,
+/// and NaN reads as −128.
 #[derive(Clone, Copy, Debug)]
 pub struct YCbCrPlanes<'a> {
     pub y: &'a [f32],
@@ -753,6 +820,14 @@ mod tests {
     fn test_pixel_layout_to_format_conversion() {
         // sRGB 8-bit → 8-bit format
         assert_eq!(PixelFormat::from(PixelLayout::Rgb8Srgb), PixelFormat::Rgb);
+        // Pre-converted YCbCr sizes like RGB of its sample type.
+        for layout in [PixelLayout::YCbCr8, PixelLayout::YCbCrF32] {
+            assert_eq!(
+                PixelFormat::from(layout).bytes_per_pixel(),
+                layout.bytes_per_pixel(),
+                "{layout:?}"
+            );
+        }
         assert_eq!(PixelFormat::from(PixelLayout::Bgr8Srgb), PixelFormat::Bgr);
         assert_eq!(PixelFormat::from(PixelLayout::Rgba8Srgb), PixelFormat::Rgba);
         assert_eq!(PixelFormat::from(PixelLayout::Rgbx8Srgb), PixelFormat::Rgba); // RGBX maps to RGBA
