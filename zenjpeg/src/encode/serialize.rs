@@ -367,6 +367,56 @@ impl ComputedConfig {
         self.write_frame_header_xyb_ex(output, false)
     }
 
+    /// Writes the frame header for QYbr mode (`'R','G','B'` with optional `By` quarter subsampling).
+    pub(crate) fn write_frame_header_qybr_ex(
+        &self,
+        output: &mut Vec<u8>,
+        is_extended: bool,
+    ) -> Result<()> {
+        let marker = if self.mode == JpegMode::Progressive {
+            MARKER_SOF2
+        } else if is_extended {
+            MARKER_SOF1
+        } else {
+            MARKER_SOF0
+        };
+
+        output.push(0xFF);
+        output.push(marker);
+
+        let length = 8u16 + 3 * 3;
+        output.push((length >> 8) as u8);
+        output.push(length as u8);
+
+        let header_width = self.original_width.unwrap_or(self.width);
+        let header_height = self.original_height.unwrap_or(self.height);
+
+        output.push(8);
+        output.push((header_height >> 8) as u8);
+        output.push(header_height as u8);
+        output.push((header_width >> 8) as u8);
+        output.push(header_width as u8);
+        output.push(3);
+
+        let yr_samp = match self.qybr_subsampling {
+            super::encoder_types::QYbrSubsampling::Full => 0x11,
+            super::encoder_types::QYbrSubsampling::ByQuarter => 0x22,
+        };
+        output.push(b'R'); // Component 0 = Y_cl
+        output.push(yr_samp);
+        output.push(0);
+
+        output.push(b'G'); // Component 1 = Rg
+        output.push(yr_samp);
+        output.push(1);
+
+        output.push(b'B'); // Component 2 = By
+        output.push(0x11);
+        output.push(2);
+
+        Ok(())
+    }
+
     /// Writes the frame header for RGB passthrough mode (SOF0/SOF1/SOF2).
     ///
     /// 3 components with IDs 'R','G','B', all 1×1 sampling, all
@@ -708,8 +758,44 @@ impl ComputedConfig {
         Ok(())
     }
 
-    /// Writes scan header for XYB mode.
-    pub(crate) fn write_scan_header_rgb_ids(&self, output: &mut Vec<u8>) -> Result<()> {
+    /// Writes scan header for QYbr sequential mode with luma (table 0) on `'R'` (`Y_cl`)
+    /// and chroma (table 1) on `'G'` (`Rg`) and `'B'` (`By`).
+    pub(crate) fn write_scan_header_qybr_luma_chroma(&self, output: &mut Vec<u8>) -> Result<()> {
+        output.push(0xFF);
+        output.push(MARKER_SOS);
+
+        let length = 6u16 + 3 * 2;
+        output.push((length >> 8) as u8);
+        output.push(length as u8);
+
+        output.push(3);
+
+        // 'R' (Y_cl): DC table 0, AC table 0 (luma)
+        output.push(b'R');
+        output.push(0x00);
+
+        // 'G' (Rg): DC table 1, AC table 1 (chroma)
+        output.push(b'G');
+        output.push(0x11);
+
+        // 'B' (By): DC table 1, AC table 1 (chroma)
+        output.push(b'B');
+        output.push(0x11);
+
+        output.push(0x00);
+        output.push(0x3F);
+        output.push(0x00);
+
+        Ok(())
+    }
+
+    /// Writes scan header for XYB / RGB mode with explicit per-component DC/AC table selectors.
+    pub(crate) fn write_scan_header_rgb_ids_mapped(
+        &self,
+        output: &mut Vec<u8>,
+        dc_sel: [u8; 3],
+        ac_sel: [u8; 3],
+    ) -> Result<()> {
         output.push(0xFF);
         output.push(MARKER_SOS);
 
@@ -720,23 +806,50 @@ impl ComputedConfig {
 
         output.push(3); // Number of components
 
-        // R component: DC table 0, AC table 0
-        output.push(b'R');
-        output.push(0x00);
-
-        // G component: DC table 0, AC table 0
-        output.push(b'G');
-        output.push(0x00);
-
-        // B component: DC table 0, AC table 0
-        output.push(b'B');
-        output.push(0x00);
+        for (i, &comp_id) in b"RGB".iter().enumerate() {
+            output.push(comp_id);
+            output.push((dc_sel[i] << 4) | ac_sel[i]);
+        }
 
         output.push(0x00); // Ss (spectral selection start)
         output.push(0x3F); // Se (spectral selection end = 63)
         output.push(0x00); // Ah/Al (successive approximation)
 
         Ok(())
+    }
+
+    /// Writes scan header for XYB / RGB mode (shared table slot 0 on all components).
+    pub(crate) fn write_scan_header_rgb_ids(&self, output: &mut Vec<u8>) -> Result<()> {
+        self.write_scan_header_rgb_ids_mapped(output, [0, 0, 0], [0, 0, 0])
+    }
+
+    /// Writes a slice of DC and AC optimized Huffman tables in a single combined DHT marker.
+    pub(crate) fn write_huffman_tables_slice(
+        &self,
+        output: &mut Vec<u8>,
+        dc_tables: &[&OptimizedTable],
+        ac_tables: &[&OptimizedTable],
+    ) {
+        output.push(0xFF);
+        output.push(MARKER_DHT);
+
+        let mut total_len = 2usize;
+        for t in dc_tables.iter().chain(ac_tables.iter()) {
+            total_len += 1 + 16 + t.values.len();
+        }
+        output.push((total_len >> 8) as u8);
+        output.push(total_len as u8);
+
+        for (id, t) in dc_tables.iter().enumerate() {
+            output.push(id as u8); // class 0 (DC)
+            output.extend_from_slice(&t.bits);
+            output.extend_from_slice(&t.values);
+        }
+        for (id, t) in ac_tables.iter().enumerate() {
+            output.push(0x10 | (id as u8)); // class 1 (AC)
+            output.extend_from_slice(&t.bits);
+            output.extend_from_slice(&t.values);
+        }
     }
 
     /// Writes DHT markers for XYB optimized tables.
@@ -789,8 +902,8 @@ impl ComputedConfig {
         output.push(num_components);
 
         for (comp_in_scan, &comp_idx) in scan.components.iter().enumerate() {
-            // Component ID: 1-based for YCbCr, or 'R','G','B' for XYB
-            let comp_id = if self.use_xyb || self.use_rgb {
+            // Component ID: 1-based for YCbCr, or 'R','G','B' for XYB/QYbr/RGB
+            let comp_id = if self.use_xyb || self.use_qybr || self.use_rgb {
                 match comp_idx {
                     0 => b'R', // 82
                     1 => b'G', // 71

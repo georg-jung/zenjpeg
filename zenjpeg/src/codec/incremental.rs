@@ -159,7 +159,7 @@ fn try_admit_vec_growth(
 /// separately as they grow. Reader strips include unused upsampling/context
 /// buffers retained by the shared scanline implementation.
 fn native_working_charge(
-    scan: &crate::decode::parser::ParsedScanData<'_>,
+    scan: &crate::decode::parser::ParsedScanData,
     rows: u32,
     threads: usize,
 ) -> u64 {
@@ -414,8 +414,13 @@ impl JpegIncrementalDecoder {
                 check_effective_max_pixels(pixels, self.effective_max_pixels)?;
                 // Provisional delivery needs only the layout. Reading parser
                 // metadata here would cache partial ICC/XMP before the SOS walk.
-                let format =
-                    select_decode_descriptor(&self.preferred, parser.num_components, precision);
+                let format = select_decode_descriptor(
+                    &self.preferred,
+                    parser.num_components,
+                    precision,
+                    parser.mode,
+                    self.config.cmyk_handling(),
+                );
                 if self.native_planar
                     && format.layout().order()
                         != if parser.num_components == 1 {
@@ -596,7 +601,7 @@ impl JpegIncrementalDecoder {
                                 )
                                 .map_err(|e| native_step_error(e.into()))?;
                         }
-                        let mut reader = ScanlineReader::from_scan_data_cow(
+                        let mut reader = ScanlineReader::from_scan_data(
                             scan_data,
                             Cow::Borrowed(&[]),
                             self.config.inner.chroma_upsampling,
@@ -607,9 +612,8 @@ impl JpegIncrementalDecoder {
                         )
                         .map_err(native_step_error_from)?;
 
-                        reader.set_incremental_restart_recovery(
-                            self.config.inner.strictness.recovers_data_errors(),
-                        );
+                        reader.row_method = crate::decode::Rows::packed(format.layout());
+                        reader.set_incremental_strictness(self.config.inner.strictness);
 
                         if self.header_buf.len() > scan_data_start {
                             let tail_len = self.header_buf.len() - scan_data_start;
@@ -776,11 +780,21 @@ impl JpegIncrementalDecoder {
             }
             if self.buffered_output.is_none() {
                 use zencodec::decode::{DecodeJob as _, DecoderConfig as _};
+                let data = core::mem::take(&mut self.header_buf);
+                let mut limits = self.limits;
+                if self.effective_max_memory < u64::MAX {
+                    // `data` remains live throughout the one-shot decode, so
+                    // deduct its retained capacity from the inner memory budget.
+                    limits.max_memory_bytes = Some(
+                        self.effective_max_memory
+                            .saturating_sub(data.capacity() as u64),
+                    );
+                }
                 let mut job = self
                     .config
                     .clone()
                     .job()
-                    .with_limits(self.limits)
+                    .with_limits(limits)
                     .with_orientation(self.orientation)
                     .with_gain_map_render(self.gain_map_render);
                 if let Some((x, y, w, h)) = self.crop_hint {
@@ -794,10 +808,9 @@ impl JpegIncrementalDecoder {
                 if let Some(stop_tok) = self.stop.clone() {
                     job = job.with_pulse(stop_tok);
                 }
-                let data = core::mem::take(&mut self.header_buf);
                 let completion_config = build_decode_config(
                     &self.config.inner,
-                    &self.limits,
+                    &limits,
                     self.crop_hint,
                     self.orientation,
                     self.policy.as_ref(),
@@ -1431,7 +1444,7 @@ impl JpegIncrementalDecoder {
                         .map_err(|e| native_step_error(e.into()))?;
                     }
                     self.format = Some(
-                        decode_descriptor(&self.preferred, &full, None)
+                        decode_descriptor(&self.preferred, &full, self.config.cmyk_handling())
                             .map_err(native_step_error_from)?,
                     );
                     self.info = Some(info);

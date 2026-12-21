@@ -29,17 +29,11 @@
 //!
 //! # ICC Profile Support
 //!
-//! The decoder can extract and apply embedded ICC profiles, including XYB profiles
-//! used by jpegli. ICC profile support requires enabling `moxcms` feature.
-//!
-//! ```ignore
-//! use zenjpeg::decode::Decoder;
-//!
-//! use zenjpeg::color::icc::TargetColorSpace;
-//! let result = Decoder::new()
-//!     .correct_color(Some(TargetColorSpace::Srgb))
-//!     .decode(&jpeg_data, enough::Unstoppable)?;
-//! ```
+//! The decoder returns pixels in the file's colour space and the embedded ICC
+//! profile alongside them; it performs no colour management. Convert with a CMS
+//! such as `zenpixels-convert` when a different target space is needed. XYB
+//! JPEGs (jpegli) are the exception: their colour model is part of the codec,
+//! so they decode to sRGB without a CMS.
 
 // IDCT modules (decoder-only)
 #[doc(hidden)]
@@ -57,6 +51,8 @@ mod image;
 #[cfg(all(feature = "parallel", any(feature = "zencodec", test)))]
 pub(crate) mod incremental_wave;
 mod native;
+mod output;
+pub use output::{Dequantization, Output, Reconstruction, Rows};
 pub(crate) mod parser;
 mod pipeline;
 mod pool;
@@ -77,8 +73,8 @@ mod ultrahdr_reader;
 // These types are public API for coefficient analysis and decode results
 #[allow(unused_imports)]
 pub use image::{
-    CoefficientComparison, ComponentCoefficients, DecodedCoefficients, DecodedImage,
-    DecodedImageF32, DecodedYCbCr, JbrdMetadata, JbrdScanInfo,
+    CoefficientComparison, ComponentCoefficients, DecodedCoefficients, DecodedYCbCr, JbrdMetadata,
+    JbrdScanInfo,
 };
 
 // New unified types
@@ -137,16 +133,6 @@ pub use enough::{Stop, Unstoppable};
 use crate::error::{Error, ErrorKind, Result};
 use crate::foundation::consts::MAX_COMPONENTS;
 use imgref::ImgRefMut;
-
-/// Result of wave parallel eligibility check.
-#[cfg(feature = "parallel")]
-#[allow(clippy::large_enum_variant)]
-enum WaveResult<'a> {
-    /// Wave-only reader (4:2:0 + box filter): all output paths use wave decode.
-    WaveOnly(ScanlineReader<'a>),
-    /// Wave state only: caller creates sequential reader and attaches this for planar i16.
-    WaveState(fused_parallel::WaveParallelState),
-}
 
 /// Compute subsampling mode from component sampling factors.
 pub(crate) fn compute_subsampling(
@@ -208,11 +194,6 @@ fn orientation_to_transform(o: zenpixels::Orientation) -> crate::lossless::Lossl
     }
 }
 
-#[cfg(feature = "moxcms")]
-use crate::color::icc::apply_icc_transform_f32;
-#[cfg(feature = "moxcms")]
-use crate::color::icc::{TargetColorSpace, apply_icc_transform};
-
 /// How a scanline reader serves rows (see `DecodeConfig::classify_scanline_route`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScanlineMode {
@@ -241,16 +222,6 @@ impl DecodeConfig {
         Self::default()
     }
 
-    /// This configuration for a scanline reader whose caller will read luma
-    /// (gray8, gray f32) or f32 RGB: the wave-only route keeps decoded RGB
-    /// rows only and refuses those reads on YCbCr frames, so it is skipped.
-    /// The planar wave state (native i16 reads) is unaffected.
-    pub(crate) fn for_plane_reads(&self) -> Self {
-        let mut config = self.clone();
-        config.wave_only_reader = false;
-        config
-    }
-
     /// Creates a per-job decode request binding this config with JPEG data.
     ///
     /// The returned [`DecodeRequest`] can optionally attach a [`DecodePool`]
@@ -274,11 +245,23 @@ impl DecodeConfig {
     /// ```
     #[must_use]
     pub fn request<'a>(&'a self, data: &'a [u8]) -> request::DecodeRequest<'a> {
+        self.request_cow(alloc::borrow::Cow::Borrowed(data))
+    }
+
+    /// Bind a borrowed or owned JPEG to a request. Streaming consumes an
+    /// owned input without copying its bytes and retains the borrowed stop.
+    #[must_use]
+    pub fn request_cow<'a>(
+        &'a self,
+        data: alloc::borrow::Cow<'a, [u8]>,
+    ) -> request::DecodeRequest<'a> {
         request::DecodeRequest::new(self, data)
     }
 
     /// Sets the output pixel format (`None` selects the source format).
-    pub fn output_format(mut self, format: impl Into<Option<PixelFormat>>) -> Self {
+    #[cfg(any(feature = "zencodec", test))]
+    pub(crate) fn output_format(mut self, format: impl Into<Option<PixelFormat>>) -> Self {
+        self.output = None;
         self.output_format = format.into();
         self
     }
@@ -295,35 +278,10 @@ impl DecodeConfig {
         self
     }
 
-    /// Sets the integer IDCT algorithm.
-    ///
-    /// Controls which fixed-point IDCT is used during decoding. The two kernels
-    /// produce slightly different pixel values (max 2-3 levels).
-    ///
-    /// - [`IdctMethod::Libjpeg`] (**default**): 13-bit Loeffler islow. Byte-exact
-    ///   with libjpeg-turbo/mozjpeg/djpeg when paired with the default
-    ///   [`ChromaUpsampling::Triangle`], and the more accurate kernel (unbiased).
-    /// - [`IdctMethod::Jpegli`]: 12-bit fixed-point, ~3% faster to decode, at the
-    ///   cost of a systematic +0.002..+0.004 rounding bias and reference-exactness.
-    ///   Despite the name this is the stb/zune kernel, *not* what C++ jpegli uses
-    ///   (jpegli decodes with a float IDCT — zenjpeg's f32 path).
-    /// - [`IdctMethod::LibjpegFast`]: libjpeg-turbo's fast-integer IDCT
-    ///   (`JDCT_IFAST`) with its x86-64 SSE2 kernel's arithmetic, so the decode
-    ///   is byte-exact with `djpeg -dct fast` and TensorFlow's `INTEGER_FAST`
-    ///   decode.
-    ///
-    /// Applies regardless of upsampling mode. 1-component (grayscale) sources
-    /// never use `Jpegli` (#154): they decode with `Libjpeg`, or with
-    /// `LibjpegFast` when that is requested.
-    pub fn idct_method(mut self, method: IdctMethod) -> Self {
-        self.idct_method = Some(method);
-        self
-    }
-
     /// Returns the effective IDCT method, considering both explicit setting
     /// and chroma upsampling mode.
     ///
-    /// - Explicit `idct_method()` always wins
+    /// - An explicit integer reconstruction selects the kernel
     /// - Default is `Libjpeg` for all upsampling modes: the libjpeg-exact
     ///   IDCT, turbo's 16-bit YCbCr→RGB and turbo's fixed h2v2 upsampling
     ///   biases, so the default triangle decode matches libjpeg-turbo.
@@ -346,19 +304,20 @@ impl DecodeConfig {
     /// | Mode | `decode()` | `scanline_reader()` |
     /// |------|-----------|-------------------|
     /// | `Off` | no-op | no-op (zero overhead) |
-    /// | `Boundary4Tap` | f32 planes | i16 planes (streaming) |
+    /// | `Boundary4Tap` | 8-bit: RGB/gray rows; f32: component planes | RGB/gray rows (streaming) |
     /// | `Knusperli` | DCT-domain | fallback to `decode()` internally |
-    /// | `Auto` | knusperli at low Q, boundary otherwise | same (falls back when needed) |
+    /// | `Auto` | `Boundary4Tap` on every output | `Boundary4Tap` (streaming) |
     ///
-    /// `Knusperli` and `Auto` (when it picks Knusperli) work in `scanline_reader()`
-    /// by transparently falling back to coefficient-based decoding. Output is
-    /// consistent regardless of which decode path you use; only memory behavior
-    /// differs (fallback buffers the full image).
+    /// 8-bit `Boundary4Tap` (and `Auto`) rows are identical from both paths,
+    /// cropped or not. `Knusperli` works in `scanline_reader()` by
+    /// transparently falling back to coefficient-based decoding, which buffers
+    /// the full image.
     ///
     /// # Performance
     ///
-    /// Boundary 4-tap adds ~5-15% decode time. Knusperli adds ~20-40% due to extra
-    /// IDCT work. When `Off` (default), zero overhead in both paths.
+    /// Boundary 4-tap adds about 1.3 ms at 2048x1360 4:2:0, 13-30% of a
+    /// sequential 8-bit decode. Knusperli adds ~20-40% due to extra IDCT work.
+    /// When `Off` (default), zero overhead in both paths.
     ///
     /// # Example
     ///
@@ -374,28 +333,65 @@ impl DecodeConfig {
         self
     }
 
-    /// Convert embedded ICC color profile to a target color space during decode.
+    /// Configure optional neural JPEG artifact removal powered by `zensr`.
     ///
-    /// When set to `Some(target)`, the decoder applies the embedded ICC profile
-    /// to convert pixel data to the specified color space. When `None` (default),
-    /// no color conversion is performed — pixels are returned in the JPEG's
-    /// native color space.
+    /// Pass [`Restoration::fast()`](crate::restoration::Restoration::fast) (or
+    /// [`Restoration::smart()`](crate::restoration::Restoration::smart) with the
+    /// `smart-restoration` feature) to enable restoration, or `None` to disable
+    /// it on a cloned decoder.
     ///
-    /// Requires the `moxcms` feature. Without it, this method is not available.
+    /// Restoration runs in the JPEG's upright coded frame before EXIF
+    /// orientation and crop, and inherits `max_pixels`, `max_memory`, and
+    /// `num_threads` (or [`DecodePool`]) from this decoder: `num_threads(0)`
+    /// uses rayon for JPEG decode (with `parallel`) and automatic worker sizing
+    /// for `zensr`, `num_threads(1)` forces serial execution in both JPEG
+    /// decode and `zensr` (preserved even under an idle `DecodePool`), and
+    /// `num_threads(n > 1)` sets `zensr` to `n` fixed model workers while JPEG
+    /// decode uses rayon.
+    ///
+    /// On [`scanline_reader`](Self::scanline_reader) /
+    /// [`scanline_reader_cow`](Self::scanline_reader_cow), restoration buffers
+    /// the full upright 8-bit frame upfront (not streamed), rejects f32 and
+    /// `Native16` targets, and does not expose [`Summary`](crate::restoration::Summary)
+    /// or `analysis_offers`; use [`decode`](Self::decode) /
+    /// [`DecodeRequest::decode`] when you need outcomes or f32 output.
     ///
     /// # Example
     ///
-    /// ```rust,ignore
-    /// use zenjpeg::color::icc::TargetColorSpace;
+    /// ```rust,no_run
+    /// use zenjpeg::decoder::{Decoder, Restoration};
     ///
-    /// let img = Decoder::new()
-    ///     .correct_color(Some(TargetColorSpace::Srgb))
-    ///     .decode(&jpeg, stop)?;
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let jpeg_data: &[u8] = &[];
+    /// let result = Decoder::new()
+    ///     .restoration(Restoration::fast())
+    ///     .request(jpeg_data)
+    ///     .decode()?;
+    /// let summary = result.restoration();
+    /// # let _ = summary;
+    /// # Ok(())
+    /// # }
     /// ```
-    #[cfg(feature = "moxcms")]
-    pub fn correct_color(mut self, target: Option<TargetColorSpace>) -> Self {
-        self.correct_color = target;
+    #[cfg(feature = "fast-restoration")]
+    pub fn restoration(
+        mut self,
+        restoration: impl Into<Option<crate::restoration::Restoration>>,
+    ) -> Self {
+        self.restoration = restoration.into();
         self
+    }
+
+    /// Whether `zensr` neural artifact removal is configured on this decoder.
+    #[inline]
+    pub(crate) fn has_artifact_removal(&self) -> bool {
+        #[cfg(feature = "fast-restoration")]
+        {
+            self.restoration.is_some()
+        }
+        #[cfg(not(feature = "fast-restoration"))]
+        {
+            false
+        }
     }
 
     /// Sets the maximum number of pixels allowed (for DoS protection).
@@ -420,12 +416,16 @@ impl DecodeConfig {
     ///
     /// Every allocation whose size comes from the header-declared dimensions:
     /// full-frame DCT coefficient storage (baseline, arithmetic, progressive)
-    /// with its per-block count and nonzero-bitmap side tables, and the
+    /// with its per-block count and nonzero-bitmap side tables, padded
+    /// floating-point planes, their upsampled copies and the primary
     /// full-frame pixel output buffer on every path (streaming, fused
     /// parallel, and buffered). Charges accumulate for the whole decode, so a
     /// multi-scan file cannot spend the budget more than once.
     ///
-    /// Per-MCU-row strip scratch is **not** counted: it is `O(width)`, not
+    /// Scanline waves also charge worker strips, restart offsets, conversion
+    /// scratch and table storage. Over-budget waves use sequential decoding.
+    ///
+    /// Sequential per-MCU-row strip scratch is **not** counted: it is `O(width)`, not
     /// `O(width * height)`, so a small header cannot amplify it. Neither are
     /// buffers the caller supplies (`decode_into`). The cap therefore bounds
     /// the decode's dimension-driven growth rather than its exact peak RSS.
@@ -561,7 +561,9 @@ impl DecodeConfig {
     /// Sets the output target controlling precision, transfer function, and IDCT variant.
     ///
     /// See [`OutputTarget`] for available options.
-    pub fn output_target(mut self, target: OutputTarget) -> Self {
+    #[cfg(any(feature = "zencodec", test))]
+    pub(crate) fn output_target(mut self, target: OutputTarget) -> Self {
+        self.output = None;
         self.output_target = target;
         self
     }
@@ -644,27 +646,6 @@ impl DecodeConfig {
         self
     }
 
-    /// Apply optimal Laplacian dequantization biases (Price & Rabbani 2000).
-    ///
-    /// Convenience method equivalent to
-    /// `.output_target(OutputTarget::SrgbF32Precise)`.
-    ///
-    /// When enabled, the decoder computes per-coefficient biases from DCT
-    /// coefficient statistics and applies them during dequantization. This
-    /// reduces reconstruction error compared to the default midpoint
-    /// reconstruction, producing measurably higher quality output.
-    ///
-    /// Tradeoff: bypasses the fast integer IDCT path, using f32 dequantization
-    /// and IDCT instead. Expect ~1.3-2x slower decoding.
-    pub fn dequant_bias(mut self, enable: bool) -> Self {
-        if enable {
-            self.output_target = OutputTarget::SrgbF32Precise;
-        } else if self.output_target.is_precise() {
-            self.output_target = OutputTarget::Srgb8;
-        }
-        self
-    }
-
     /// Sets a crop region for decode.
     ///
     /// Only the specified sub-region of the image will be output.
@@ -673,6 +654,11 @@ impl DecodeConfig {
     /// the crop, providing significant speedup for small crops of large images.
     ///
     /// The crop is applied in output space (after `auto_orient` / `transform`).
+    ///
+    /// A [`scanline_reader`](Self::scanline_reader) stops reading the scan
+    /// after the crop's last row, so it reports only the data errors above
+    /// that row, even under [`Strictness::Strict`]; [`decode`](Self::decode)
+    /// reads the whole file.
     ///
     /// # Example
     /// ```ignore
@@ -892,13 +878,10 @@ impl DecodeConfig {
 
     /// Estimates peak memory usage for decoding an image of given dimensions.
     ///
-    /// This is useful for checking if an image can be decoded within memory limits
-    /// before attempting to decode it. The estimate includes:
-    /// - Strip buffers for one MCU row (Y, Cb, Cr at 2 bytes per pixel)
-    /// - Output RGB buffer (3 bytes per pixel)
-    ///
-    /// For streaming decode (baseline 4:4:4), no coefficient storage is needed.
-    /// For progressive or subsampled images, add ~128 bytes per DCT block for coefficients.
+    /// Uses the configured output layout and precision. Allows for MCU
+    /// padding, progressive coefficients, row scratch, float reconstruction
+    /// and a second output during conversion. See [`crate::heuristics`] for
+    /// exclusions. Returns `usize::MAX` if the estimate cannot fit.
     ///
     /// # Example
     /// ```
@@ -910,32 +893,28 @@ impl DecodeConfig {
     /// ```
     #[must_use]
     pub fn estimate_memory_usage(&self, width: u32, height: u32) -> usize {
-        let w = width as usize;
-        let h = height as usize;
-
-        // MCU width for strip buffers (padded to 8)
-        let mcu_cols = (w + 7) / 8;
-        let strip_width = mcu_cols * 8;
-        let strip_height = 8; // One MCU row
-
-        // Strip buffers: Y, Cb, Cr each at i16 (2 bytes per pixel)
-        let strip_size = strip_width * strip_height;
-        let strip_total = strip_size * 2 * 3; // 3 components, 2 bytes each
-
-        // Output RGB buffer: 3 bytes per pixel
-        let rgb_size = w * h * 3;
-
-        // Total for streaming decode (baseline 4:4:4)
-        let streaming_total = strip_total + rgb_size;
-
-        // For non-streaming paths (progressive, subsampled), coefficient storage is needed
-        // ~130 bytes per block (64 i16 coefficients + u8 coeff count + alignment)
-        // 3 components, (w/8) * (h/8) blocks per component
-        let blocks_per_component = mcu_cols * ((h + 7) / 8);
-        let coeff_storage = blocks_per_component * 130 * 3;
-
-        // Return worst case (non-streaming)
-        streaming_total.max(coeff_storage + rgb_size)
+        let format = self.output_format.unwrap_or(PixelFormat::Rgb);
+        let channels = format.stored_channels();
+        let sample_bytes = if self.output_target.is_f32() {
+            4
+        } else if self.word_output() {
+            2
+        } else {
+            1
+        };
+        let bpp = self.output.as_ref().and_then(Output::format).map_or_else(
+            || format.bytes_per_pixel().max(channels * sample_bytes),
+            |f| f.layout().bytes_per_pixel(),
+        );
+        let estimate =
+            crate::heuristics::decode_layout(width, height, bpp, bpp == channels * 4, false);
+        #[cfg(feature = "fast-restoration")]
+        if let Some(spec) = self.restoration {
+            let peak =
+                crate::restoration::estimate_peak_memory(self, spec, width, height, bpp as u64);
+            return usize::try_from(estimate.peak_memory_bytes_max.max(peak)).unwrap_or(usize::MAX);
+        }
+        usize::try_from(estimate.peak_memory_bytes_max).unwrap_or(usize::MAX)
     }
 
     /// Creates a pull-based scanline reader for streaming decode.
@@ -944,22 +923,28 @@ impl DecodeConfig {
     /// image into memory. Uses streaming single-pass decode for baseline JPEGs
     /// (all standard subsampling modes: 4:4:4, 4:2:0, 4:2:2). Progressive and
     /// non-interleaved files are read from their coefficients; CMYK, XYB,
-    /// sampling shapes the strip does not serve, orientation transforms and
-    /// Knusperli deblocking fall back to a buffered decode.
+    /// sampling shapes the strip does not serve, orientation transforms,
+    /// Knusperli deblocking, and neural artifact restoration fall back to a
+    /// whole-frame buffered decode.
     ///
-    /// With `--features parallel`, wave-parallel decode activates
-    /// automatically for files with restart markers on MCU-row boundaries and
-    /// at least 1024 MCUs, under the default [`OutputTarget::Srgb8`] and
-    /// [`DeblockMode::Off`]: restart segments are decoded in parallel via
-    /// rayon into a reusable wave buffer with a 6 MB memory budget. With
-    /// nearest-neighbour 4:2:2 or 4:2:0 upsampling the reader then holds
-    /// decoded RGB rows, so on YCbCr frames `read_rows_gray8`,
-    /// `read_rows_gray_f32`, `read_rows_gray_linear_f32`,
-    /// `read_rows_ycbcr_f32` and `read_rows_rgba_f32` return
-    /// [`ErrorKind::UnsupportedFeature`](crate::decoder::ErrorKind::UnsupportedFeature)
-    /// (every RGB-family read and `read_rows_ycbcr_native_i16` are served).
-    /// Use [`num_threads(1)`](Self::num_threads) to force sequential decode,
-    /// which serves every read.
+    /// When neural artifact restoration is configured, this reader buffers the
+    /// full upright 8-bit frame upfront, rejects f32 and `Native16` output
+    /// targets, and does not expose restoration `Summary` or smart
+    /// `analysis_offers` (use [`decode`](Self::decode) /
+    /// [`DecodeRequest::decode`] for those).
+    ///
+    /// [`Self::with_output`] fixes the destination before the first row.
+    /// The default is RGB8. Use separate readers for different formats.
+    /// A mismatched read fails without writing pixels or consuming a row.
+    ///
+    /// With `parallel`, integer decoding can use restart waves on frames
+    /// with at least 1024 MCUs and four or more segments of one to eight
+    /// complete MCU rows. Nearest-neighbor 4:2:2 and 4:2:0 use packed RGB
+    /// waves for declared byte color output and planes for gray or native
+    /// output. The output buffer targets 6 MiB. When a segment exceeds that
+    /// size or the wave exceeds [`Self::max_memory`], decoding stays sequential.
+    /// Use
+    /// [`num_threads(1)`](Self::num_threads) to force sequential decode.
     ///
     /// # Example
     /// ```ignore
@@ -1006,21 +991,124 @@ impl DecodeConfig {
         data: &'a [u8],
         stop: &'a dyn Stop,
     ) -> Result<ScanlineReader<'a>> {
-        stop.check()?;
-        let mut reader = self.scanline_reader_inner(data, stop)?;
+        self.scanline_reader_with_inbound_offers(
+            alloc::borrow::Cow::Borrowed(data),
+            stop,
+            EMPTY_REQUEST_OFFERS,
+        )
+    }
+
+    pub(super) fn scanline_reader_with_inbound_offers<'a>(
+        &self,
+        data: alloc::borrow::Cow<'a, [u8]>,
+        stop: &'a dyn Stop,
+        offers: RequestOffers<'_>,
+    ) -> Result<ScanlineReader<'a>> {
+        let mut reader = self.build_reader(data, stop, offers)?;
         reader.stop = stop;
         Ok(reader)
     }
 
+    fn build_reader<'a>(
+        &self,
+        input: alloc::borrow::Cow<'a, [u8]>,
+        stop: &dyn Stop,
+        offers: RequestOffers<'_>,
+    ) -> Result<ScanlineReader<'a>> {
+        stop.check()?;
+        if let Some(Output::Source {
+            via: Reconstruction::Unclamped(method),
+            ..
+        }) = &self.output
+        {
+            if matches!(
+                method,
+                IdctMethod::LibjpegFast | IdctMethod::Fractional | IdctMethod::Auto
+            ) || matches!(
+                self.rows,
+                Rows::NativeStrip | Rows::Components16 | Rows::Cmyk16
+            ) {
+                return Err(Error::unsupported_feature(
+                    "unclamped output requires signed integer IDCT strips",
+                ));
+            }
+            let mut config = self.clone();
+            config.output = None;
+            config.num_threads = 1;
+            let mut reader = config.scanline_reader_inner(input, stop, offers)?;
+            reader.bind_unclamped(self.rows)?;
+            return Ok(reader);
+        }
+        if let Some(output) = &self.output {
+            let cfg = self.prepare_output(output, &input, stop)?;
+            return cfg
+                .scanline_reader_inner(input, stop, offers)?
+                .bind_output(output);
+        }
+        let mut config = self.clone();
+        if config.row_layout.is_none() {
+            config.row_layout = config.rows.layout();
+        }
+        if config.rows == Rows::NativeStrip {
+            config.num_threads = 1;
+        }
+        // Raw native i16 planar reads return [0, 255] Q.0 samples; keep them
+        // on Libjpeg even if Fractional or Auto was requested.
+        if matches!(config.rows, Rows::NativeStrip | Rows::NativeI16)
+            && matches!(
+                config.idct_method,
+                Some(IdctMethod::Fractional | IdctMethod::Auto)
+            )
+        {
+            config.idct_method = Some(IdctMethod::Libjpeg);
+        }
+        let mut reader = config.scanline_reader_inner(input, stop, offers)?;
+        reader.row_method = config.rows;
+        reader.rgb_encoded = self.output_target.is_f32() && !self.output_target.is_linear();
+        if config.rows == Rows::NativeStrip {
+            reader.enable_native_planar()?;
+        }
+        Ok(reader)
+    }
+
+    // A byte callback can override the destination on a float-configured
+    // decoder. Only allocate float storage for a float row method.
+    fn wants_float_rows(&self) -> bool {
+        self.output_target.is_f32()
+            && self
+                .rows
+                .layout()
+                .is_some_and(|l| l.sample() == zenpixels::SampleType::F32)
+    }
+
     fn scanline_reader_inner<'a>(
         &self,
-        data: &'a [u8],
+        input: alloc::borrow::Cow<'a, [u8]>,
         stop: &dyn Stop,
+        inbound_offers: RequestOffers<'_>,
     ) -> Result<ScanlineReader<'a>> {
-        // Check if we need a transform — if so, use the buffered pixel-domain path
+        let data = input.as_ref();
+        #[cfg(feature = "fast-restoration")]
+        crate::restoration::validate_scanline_config(self, inbound_offers)?;
+        if self.has_artifact_removal() {
+            return self.scanline_reader_deblock_fallback(input, stop, inbound_offers);
+        }
+
+        // The streaming boundary filter operates on bytes. A declared
+        // floating reconstruction must instead filter the same planes as decode().
+        if self.wants_float_rows() && self.deblock_mode != DeblockMode::Off {
+            return self.buffered_float_reader(input, stop);
+        }
         let effective_transform = self.compute_effective_transform_from_data(data);
         if effective_transform != crate::lossless::LosslessTransform::None {
-            return self.scanline_reader_with_transform(data, stop);
+            if self.wants_float_rows()
+                && let Some(mut reader) =
+                    self.oriented_float_reader(data, effective_transform.as_orientation(), stop)?
+            {
+                reader.attach_data(input);
+                return Ok(reader);
+            }
+            return self.scanline_reader_with_transform(input, stop);
         }
 
         let mut parser = JpegParser::with_strictness(
@@ -1036,40 +1124,42 @@ impl DecodeConfig {
         self.validate_native_options(&parser)?;
         if parser.mode == JpegMode::Lossless {
             let predictive = parser.predictive_reader(stop)?;
-            let mut reader = ScanlineReader::from_predictive(
-                alloc::borrow::Cow::Borrowed(data),
+            let (w, h, n, p) = (
                 parser.width,
                 parser.height,
                 parser.num_components,
                 parser.precision,
-                predictive,
-                parser.color_model,
-                core::array::from_fn(|i| parser.components[i].id),
             );
-            self.apply_crop(&mut reader, parser.width, parser.height, 1)?;
+            let ids = core::array::from_fn(|i| parser.components[i].id);
+            let model = parser.color_model;
+            let mut reader =
+                ScanlineReader::from_predictive(input, w, h, n, p, predictive, model, ids);
+            self.apply_crop(&mut reader, w, h, 1)?;
             return Ok(reader);
         }
 
         if self.uses_component_rows(&parser) {
             let source = parser.component_rows(self.chroma_upsampling, stop)?;
+            let (w, h) = (parser.width, parser.height);
             let mut reader = ScanlineReader::from_component_rows(
-                alloc::borrow::Cow::Borrowed(data),
+                alloc::borrow::Cow::Borrowed(&[]),
                 &parser,
                 source,
             );
-            self.apply_crop(&mut reader, parser.width, parser.height, 1)?;
+            reader.attach_data(input);
+            self.apply_crop(&mut reader, w, h, 1)?;
             return Ok(reader);
         }
 
-        // Knusperli needs full coefficient access. When requested (explicitly or
-        // via Auto at low Q), fall back to decode() + buffered scanline reader
-        // transparently — the caller gets correct deblocked output without
-        // streaming memory savings.
-        if self.needs_coefficient_deblock(&parser) {
-            return self.scanline_reader_deblock_fallback(data, stop);
+        // Knusperli needs full coefficient access: fall back to decode() +
+        // buffered scanline reader transparently — the caller gets bit-identical
+        // output without streaming memory savings. `Auto` filters 8-bit output
+        // with `Boundary4Tap`, which streams.
+        if self.deblock_mode == DeblockMode::Knusperli {
+            return self.scanline_reader_deblock_fallback(input, stop, EMPTY_REQUEST_OFFERS);
         }
 
-        let route = Self::classify_scanline_route(&parser)?;
+        let route = self.classify_scanline_route(&parser)?;
         let mcu_height = route.mcu_height;
         let (width, height) = (parser.width, parser.height);
 
@@ -1083,8 +1173,9 @@ impl DecodeConfig {
                 let coeffs = self.decode_buffered_coefficients(&mut parser, stop)?;
                 // Same output target as the streaming strip, so a file's rows
                 // do not depend on which strip route serves it.
+                let precision = parser.precision;
                 let mut reader = ScanlineReader::from_coefficients(
-                    alloc::borrow::Cow::Borrowed(data),
+                    input,
                     coeffs,
                     self.chroma_upsampling,
                     self.effective_idct_method(),
@@ -1092,17 +1183,21 @@ impl DecodeConfig {
                     self.deblock_mode,
                     self.alloc_pref,
                     route.color_model,
-                    parser.precision,
+                    precision,
                 )?;
                 self.apply_crop(&mut reader, width, height, mcu_height)?;
                 return Ok(reader);
             }
             ScanlineMode::Pixels => {
+                if self.wants_float_rows() && parser.num_components <= 3 {
+                    return self.buffered_float_reader(input, stop);
+                }
                 let num_components = parser.num_components;
-                let subsampling = compute_subsampling(&parser.components, num_components);
+                let subsampling = compute_subsampling(&parser.components, parser.num_components);
                 let pixels = self.decode_buffered_pixels(&mut parser, &route, stop)?;
+                let deblock = self.scanline_deblock(&parser);
                 let mut reader = ScanlineReader::new_buffered(
-                    data,
+                    input,
                     width,
                     height,
                     num_components,
@@ -1110,6 +1205,7 @@ impl DecodeConfig {
                     pixels,
                     route.color_model,
                 );
+                reader.set_deblock(deblock);
                 self.apply_crop(&mut reader, width, height, mcu_height)?;
                 return Ok(reader);
             }
@@ -1122,40 +1218,34 @@ impl DecodeConfig {
         let width = scan_data.width;
         let height = scan_data.height;
 
-        // Try wave-parallel mode for images with DRI restart markers
         #[cfg(feature = "parallel")]
-        if scan_data.precision == 8
+        let wave = if scan_data.precision == 8
             && self.output_target != OutputTarget::Native16
             && self.num_threads != 1
-            && let Some(result) = self.try_wave_parallel(&scan_data, mcu_height)?
         {
-            match result {
-                WaveResult::WaveOnly(reader) => return Ok(reader),
-                WaveResult::WaveState(wave_state) => {
-                    // Sequential reader with wave state for planar i16 only
-                    let mut reader = ScanlineReader::from_scan_data(
-                        scan_data,
-                        self.chroma_upsampling,
-                        self.effective_idct_method(),
-                        self.output_target,
-                        self.deblock_mode,
-                        self.alloc_pref,
-                    )?;
-                    reader.attach_wave_state(wave_state);
-                    self.apply_crop(&mut reader, width, height, mcu_height)?;
-                    return Ok(reader);
-                }
-            }
+            self.compute_wave_state(&scan_data, &input, mcu_height)?
+        } else {
+            None
+        };
+        #[cfg(feature = "parallel")]
+        if let Some((state, true)) = wave {
+            let mut reader = ScanlineReader::new_wave_parallel(input, state, self.row_layout)?;
+            self.apply_crop(&mut reader, width, height, mcu_height)?;
+            return Ok(reader);
         }
-
         let mut reader = ScanlineReader::from_scan_data(
             scan_data,
+            input,
             self.chroma_upsampling,
             self.effective_idct_method(),
             self.output_target,
             self.deblock_mode,
             self.alloc_pref,
         )?;
+        #[cfg(feature = "parallel")]
+        if let Some((state, false)) = wave {
+            reader.attach_wave_state(state);
+        }
         self.apply_crop(&mut reader, width, height, mcu_height)?;
         Ok(reader)
     }
@@ -1165,18 +1255,22 @@ impl DecodeConfig {
     /// and can be effectively `'static` (no external borrow).
     ///
     /// `Cow::Borrowed` delegates to [`scanline_reader`](Self::scanline_reader).
-    /// Owned readers route like borrowed ones, including the wave-parallel
-    /// reader and its refused reads described there.
+    /// Owned readers route identically to borrowed ones, including the
+    /// wave-parallel reader and whole-frame buffered restoration fallback
+    /// described there.
     pub fn scanline_reader_cow<'a>(
         &self,
         data: alloc::borrow::Cow<'a, [u8]>,
     ) -> Result<ScanlineReader<'a>> {
-        use alloc::borrow::Cow;
+        self.scanline_reader_cow_checked(data, &Unstoppable)
+    }
 
-        match data {
-            Cow::Borrowed(slice) => self.scanline_reader(slice),
-            Cow::Owned(vec) => self.scanline_reader_owned(vec),
-        }
+    pub(crate) fn scanline_reader_cow_checked<'a>(
+        &self,
+        data: alloc::borrow::Cow<'a, [u8]>,
+        stop: &dyn Stop,
+    ) -> Result<ScanlineReader<'a>> {
+        self.build_reader(data, stop, EMPTY_REQUEST_OFFERS)
     }
 
     fn uses_component_rows(&self, parser: &JpegParser<'_>) -> bool {
@@ -1189,26 +1283,21 @@ impl DecodeConfig {
     }
 
     fn validate_native_options(&self, parser: &JpegParser<'_>) -> Result<()> {
-        if self.output_target == OutputTarget::Native16 && self.correct_color.is_some() {
-            return Err(Error::unsupported_feature(
-                "ICC conversion is unavailable for native integer output",
-            ));
-        }
         if parser.precision == 8
             && parser.mode != JpegMode::Lossless
             && !self.uses_component_rows(parser)
         {
             return Ok(());
         }
-        if self.deblock_mode != DeblockMode::Off
-            || self.output_target.uses_dequant_bias()
-            || self.correct_color.is_some()
-        {
+        if self.deblock_mode != DeblockMode::Off || self.output_target.uses_dequant_bias() {
             return Err(Error::unsupported_feature(
-                "native precision decoding does not support deblocking, dequantization bias or ICC conversion",
+                "native precision decoding does not support deblocking or dequantization bias",
             ));
         }
-        if parser.color_model == color_model::ColorModel::Xyb {
+        if matches!(
+            parser.color_model,
+            color_model::ColorModel::Xyb | color_model::ColorModel::QYbr
+        ) {
             return Err(Error::unsupported_feature(
                 "native precision output requires gray, RGB or YCbCr components",
             ));
@@ -1245,7 +1334,7 @@ impl DecodeConfig {
         parser.plan().strip()
     }
 
-    fn classify_scanline_route(parser: &parser::JpegParser<'_>) -> Result<ScanlineRoute> {
+    fn classify_scanline_route(&self, parser: &parser::JpegParser<'_>) -> Result<ScanlineRoute> {
         if parser.height == 0 {
             return Err(Error::unsupported_feature(
                 "scanline reader does not support DNL mode (height=0 in SOF)",
@@ -1276,15 +1365,15 @@ impl DecodeConfig {
             );
         // The strip renders grayscale 1x1 and the three-plane shapes with
         // factors up to 2 for YCbCr / RGB (`PathPlan::strip`); everything else
-        // decodes to pixels up front. Grayscale progressive also stays on
-        // pixels: its gray buffer already serves every read natively.
+        // decodes to pixels up front. Progressive grayscale uses coefficients
+        // for f32 output to avoid rounding through gray bytes.
         let mode = if !(plan.strip()
             || is_grayscale && crate::decode::precision::is_12_bit(parser.precision))
         {
             ScanlineMode::Pixels
         } else if !needs_coefficients {
             ScanlineMode::Streaming
-        } else if is_grayscale && parser.precision == 8 {
+        } else if is_grayscale && parser.precision == 8 && !self.output_target.is_f32() {
             ScanlineMode::Pixels
         } else {
             ScanlineMode::Coefficients
@@ -1298,21 +1387,18 @@ impl DecodeConfig {
         })
     }
 
-    /// Knusperli (and Auto-at-low-Q) deblocking needs full coefficient
-    /// access, so those requests fall back to the buffered decode path.
-    fn needs_coefficient_deblock(&self, parser: &parser::JpegParser<'_>) -> bool {
-        match self.deblock_mode {
-            DeblockMode::Knusperli => true,
-            DeblockMode::Auto => {
-                let dc_quant = parser
-                    .quant_tables
-                    .iter()
-                    .find_map(|qt| qt.as_ref().map(|t| t[0]))
-                    .unwrap_or(0);
-                dc_quant >= 27
-            }
-            _ => false,
-        }
+    /// The `Boundary4Tap` strength a buffered scanline reader of `parser`'s
+    /// frame filters its rows with: the one-shot 8-bit filter, applied as rows
+    /// are read so gray reads are filtered as gray.
+    fn scanline_deblock(
+        &self,
+        parser: &parser::JpegParser<'_>,
+    ) -> Option<crate::deblock::boundary::Taps> {
+        let luma = parser
+            .components
+            .first()
+            .and_then(|c| parser.quant_tables[c.quant_table_idx as usize].as_ref());
+        scanline::boundary_strength(self.deblock_mode, luma, parser.width, parser.height)
     }
 
     /// Fully decode to pixels for the buffered scanline modes.
@@ -1332,13 +1418,14 @@ impl DecodeConfig {
         {
             parser.parallel_strategy = self.parallel_strategy;
         }
-        parser.decode(&stop)?;
-
-        let output_format = if route.is_grayscale {
+        let output_format = if route.is_grayscale || self.buffer_gray(route.color_model) {
             PixelFormat::Gray
         } else {
             PixelFormat::Rgb
         };
+        parser.streaming_output_format = Some(output_format);
+        parser.decode(&stop)?;
+
         parser.to_pixels(
             output_format,
             self.chroma_upsampling,
@@ -1371,311 +1458,14 @@ impl DecodeConfig {
         parser.extract_coefficients()
     }
 
-    /// Internal: create a scanline reader that owns its JPEG data.
-    ///
-    /// The parser borrows `&vec` temporarily for header parsing, then the
-    /// reader stores `Cow::Owned(vec)` for ongoing entropy decoding.
-    fn scanline_reader_owned<'a>(&self, vec: alloc::vec::Vec<u8>) -> Result<ScanlineReader<'a>> {
-        use alloc::borrow::Cow;
-
-        // Check if we need a transform
-        let effective_transform = self.compute_effective_transform_from_data(&vec);
-        if effective_transform != crate::lossless::LosslessTransform::None {
-            return self.scanline_reader_with_transform_owned(vec);
-        }
-
-        {
-            let mut parser = JpegParser::with_strictness(
-                &vec,
-                self.max_pixels,
-                self.max_memory,
-                None,
-                self.strictness,
-                self.alloc_pref,
-            )?;
-            parser.read_header()?;
-            self.validate_native_options(&parser)?;
-            if parser.mode == JpegMode::Lossless {
-                let (w, h, n, p) = (
-                    parser.width,
-                    parser.height,
-                    parser.num_components,
-                    parser.precision,
-                );
-                let predictive = parser.predictive_reader(&Unstoppable)?;
-                let model = parser.color_model;
-                let ids = core::array::from_fn(|i| parser.components[i].id);
-                let mut reader = ScanlineReader::from_predictive(
-                    Cow::Owned(vec),
-                    w,
-                    h,
-                    n,
-                    p,
-                    predictive,
-                    model,
-                    ids,
-                );
-                self.apply_crop(&mut reader, w, h, 1)?;
-                return Ok(reader);
-            }
-            if self.uses_component_rows(&parser) {
-                let source = parser.component_rows(self.chroma_upsampling, &Unstoppable)?;
-                let (w, h) = (parser.width, parser.height);
-                let mut reader =
-                    ScanlineReader::from_component_rows(Cow::Borrowed(&[]), &parser, source);
-                reader.replace_data(vec);
-                self.apply_crop(&mut reader, w, h, 1)?;
-                return Ok(reader);
-            }
-        }
-
-        // Phase 1: parse the JPEG data, extract everything we need.
-        // The parser borrows &vec; we must drop all parser-derived borrows
-        // before moving vec into Cow::Owned.
-        #[allow(clippy::large_enum_variant)]
-        enum ParseResult {
-            Buffered {
-                width: u32,
-                height: u32,
-                num_components: u8,
-                subsampling: Subsampling,
-                pixels: alloc::vec::Vec<u8>,
-                color_model: color_model::ColorModel,
-                mcu_height: usize,
-            },
-            Coefficients {
-                precision: u8,
-                coeffs: DecodedCoefficients,
-                width: u32,
-                height: u32,
-                color_model: color_model::ColorModel,
-                mcu_height: usize,
-            },
-            Streaming {
-                scan_data: parser::ParsedScanData<'static>,
-                width: u32,
-                height: u32,
-                mcu_height: usize,
-                #[cfg(feature = "parallel")]
-                wave_info: Option<(fused_parallel::WaveParallelState, bool)>,
-            },
-        }
-
-        // Check if deblock mode needs coefficient path (Knusperli or Auto at low Q)
-        {
-            let needs_deblock = match self.deblock_mode {
-                DeblockMode::Knusperli => true,
-                DeblockMode::Auto => {
-                    let mut peek = JpegParser::with_strictness(
-                        &vec,
-                        self.max_pixels,
-                        self.max_memory,
-                        None,
-                        self.strictness,
-                        self.alloc_pref,
-                    )?;
-                    peek.read_header()?;
-                    self.needs_coefficient_deblock(&peek)
-                }
-                _ => false,
-            };
-            if needs_deblock {
-                return self.scanline_reader_deblock_fallback_owned(vec);
-            }
-        }
-
-        let parse_result = {
-            let mut parser = JpegParser::with_strictness(
-                &vec,
-                self.max_pixels,
-                self.max_memory,
-                None,
-                self.strictness,
-                self.alloc_pref,
-            )?;
-            parser.read_header()?;
-
-            let route = Self::classify_scanline_route(&parser)?;
-            let mcu_height = route.mcu_height;
-
-            if route.mode == ScanlineMode::Coefficients {
-                let (width, height) = (parser.width, parser.height);
-                let coeffs = self.decode_buffered_coefficients(&mut parser, &Unstoppable)?;
-                ParseResult::Coefficients {
-                    precision: parser.precision,
-                    coeffs,
-                    width,
-                    height,
-                    color_model: route.color_model,
-                    mcu_height,
-                }
-            } else if route.mode == ScanlineMode::Pixels {
-                let width = parser.width;
-                let height = parser.height;
-                let num_components = parser.num_components;
-                let subsampling = compute_subsampling(&parser.components, num_components);
-                let pixels = self.decode_buffered_pixels(&mut parser, &route, &Unstoppable)?;
-
-                ParseResult::Buffered {
-                    width,
-                    height,
-                    num_components,
-                    subsampling,
-                    pixels,
-                    color_model: route.color_model,
-                    mcu_height,
-                }
-            } else {
-                let is_grayscale = route.is_grayscale;
-                {
-                    // Baseline streaming mode
-                    let scan_data = parser.into_scan_data(is_grayscale)?;
-                    let width = scan_data.width;
-                    let height = scan_data.height;
-
-                    // Try wave-parallel — only extract the WaveParallelState,
-                    // not a full ScanlineReader (which would borrow vec).
-                    #[cfg(feature = "parallel")]
-                    let wave_info = if self.num_threads != 1 {
-                        self.compute_wave_state(&scan_data, mcu_height)?
-                    } else {
-                        None
-                    };
-
-                    // Release the borrow on vec by converting to owned scan data
-                    let scan_data = scan_data.into_owned();
-
-                    ParseResult::Streaming {
-                        scan_data,
-                        width,
-                        height,
-                        mcu_height,
-                        #[cfg(feature = "parallel")]
-                        wave_info,
-                    }
-                }
-            }
-        };
-        // parser and all borrows of vec are now dropped.
-
-        // Phase 2: construct the reader with owned data.
-        match parse_result {
-            ParseResult::Buffered {
-                width,
-                height,
-                num_components,
-                subsampling,
-                pixels,
-                color_model,
-                mcu_height,
-            } => {
-                let mut reader = ScanlineReader::new_buffered_cow(
-                    Cow::Owned(vec),
-                    width,
-                    height,
-                    num_components,
-                    subsampling,
-                    pixels,
-                    color_model,
-                );
-                self.apply_crop(&mut reader, width, height, mcu_height)?;
-                Ok(reader)
-            }
-            ParseResult::Coefficients {
-                precision,
-                coeffs,
-                width,
-                height,
-                color_model,
-                mcu_height,
-            } => {
-                let mut reader = ScanlineReader::from_coefficients(
-                    Cow::Owned(vec),
-                    coeffs,
-                    self.chroma_upsampling,
-                    self.effective_idct_method(),
-                    self.output_target,
-                    self.deblock_mode,
-                    self.alloc_pref,
-                    color_model,
-                    precision,
-                )?;
-                self.apply_crop(&mut reader, width, height, mcu_height)?;
-                Ok(reader)
-            }
-            ParseResult::Streaming {
-                scan_data,
-                width,
-                height,
-                mcu_height,
-                #[cfg(feature = "parallel")]
-                wave_info,
-            } => {
-                #[cfg(feature = "parallel")]
-                if let Some((wave_state, is_wave_only)) = wave_info {
-                    if is_wave_only {
-                        // Wave-only: create reader from wave state with owned data
-                        let mut reader =
-                            ScanlineReader::new_wave_parallel_cow(Cow::Owned(vec), wave_state);
-                        self.apply_crop(&mut reader, width, height, mcu_height)?;
-                        return Ok(reader);
-                    } else {
-                        let mut reader = ScanlineReader::from_scan_data_cow(
-                            scan_data,
-                            Cow::Owned(vec),
-                            self.chroma_upsampling,
-                            self.effective_idct_method(),
-                            self.output_target,
-                            self.deblock_mode,
-                            self.alloc_pref,
-                        )?;
-                        reader.attach_wave_state(wave_state);
-                        self.apply_crop(&mut reader, width, height, mcu_height)?;
-                        return Ok(reader);
-                    }
-                }
-
-                let mut reader = ScanlineReader::from_scan_data_cow(
-                    scan_data,
-                    Cow::Owned(vec),
-                    self.chroma_upsampling,
-                    self.effective_idct_method(),
-                    self.output_target,
-                    self.deblock_mode,
-                    self.alloc_pref,
-                )?;
-                self.apply_crop(&mut reader, width, height, mcu_height)?;
-                Ok(reader)
-            }
-        }
-    }
-
-    /// What the buffered scanline fallbacks (lossless transform, coefficient
-    /// deblocking) decode with: 8-bit RGB, or gray for one-component frames,
-    /// whatever the caller's `output_format` / `output_target`. Their
-    /// buffered reader serves every read from those bytes, as the readers of
-    /// `decode_buffered_pixels` do; the caller's format applies to the reads.
-    fn buffered_fallback_config(&self, model: color_model::ColorModel) -> Self {
-        let mut config = self.clone();
-        config.output_format = Some(if model == color_model::ColorModel::Gray {
-            PixelFormat::Gray
-        } else {
-            PixelFormat::Rgb
-        });
-        config.output_target = OutputTarget::Srgb8;
-        config
-    }
-
-    /// MCU row height (max vertical sampling factor x 8) and colour model of
-    /// the source, from a header-only probe. The MCU height resolves user crop
-    /// regions on the scanline transform paths (the pre-transform sampling
-    /// factors, as before); the model is decided at SOF, so it matches every
-    /// decode path.
-    fn source_header(
+    // Axis changes require random access to coefficients. Reconstruct the
+    // source pixels in tiles so MCU padding never rotates into view.
+    fn oriented_float_reader<'a>(
         &self,
         data: &[u8],
+        orientation: zenpixels::Orientation,
         stop: &dyn Stop,
-    ) -> Result<(usize, color_model::ColorModel, bool)> {
+    ) -> Result<Option<ScanlineReader<'a>>> {
         let mut parser = JpegParser::with_strictness(
             data,
             self.max_pixels,
@@ -1685,65 +1475,155 @@ impl DecodeConfig {
             self.alloc_pref,
         )?;
         parser.read_header_with_stop(stop)?;
-        Ok((
-            parser.shape.max_v as usize * 8,
+        if parser.height == 0 {
+            return Err(Error::unsupported_feature(
+                "scanline reader does not support DNL mode (height=0 in SOF)",
+            ));
+        }
+        if parser.precision != 8 || !parser.plan().strip() || parser.mode == JpegMode::Lossless {
+            return Ok(None);
+        }
+        // Precise rows keep one bias checkpoint per four source MCU rows for
+        // the whole image (`scanline/float.rs`).
+        if self.output_target.uses_dequant_bias() {
+            let comps = &parser.components[..parser.num_components as usize];
+            let mcu_height = match comps {
+                [_] => 8,
+                _ => {
+                    8 * comps
+                        .iter()
+                        .map(|c| c.v_samp_factor as usize)
+                        .max()
+                        .unwrap_or(1)
+                }
+            };
+            let checkpoints = 1 + (parser.height as usize).div_ceil(mcu_height) / 4;
+            parser.charge_memory(
+                checkpoints.saturating_mul(size_of::<[[f32; 64]; 3]>()),
+                "float bias history",
+            )?;
+        }
+        let coeffs = self.decode_buffered_coefficients(&mut parser, stop)?;
+        let mut reader = ScanlineReader::from_coefficients(
+            alloc::borrow::Cow::Borrowed(&[]),
+            coeffs,
+            self.chroma_upsampling,
+            self.effective_idct_method(),
+            self.output_target,
+            self.deblock_mode,
+            self.alloc_pref,
             parser.color_model,
-            parser.precision != 8
-                || parser.mode == JpegMode::Lossless
-                || self.output_target == OutputTarget::Native16,
-        ))
+            8,
+        )?;
+        reader.float_orientation = orientation;
+        let (w, h) = orientation.output_dimensions(parser.width, parser.height);
+        self.apply_crop(&mut reader, w, h, 8)?;
+        Ok(Some(reader))
     }
 
-    /// Transform path for owned data: fully decodes and stores owned data.
-    ///
-    /// Transforms are applied in the pixel domain by decode() (issue #149:
-    /// the DCT-domain transform shifted content and desynced chroma for
-    /// non-MCU-aligned subsampled images, and diverged from the upright
-    /// IDCT for dimension swaps). Serve the oriented pixels from a buffered
-    /// reader so the scanline path matches decode() exactly.
-    fn scanline_reader_with_transform_owned<'a>(
+    fn buffer_gray(&self, model: color_model::ColorModel) -> bool {
+        // RGB float luma uses the unrounded weighted sum. CMYK and YCCK
+        // retain the original conversion error on a gray read.
+        use color_model::ColorModel;
+        (model == ColorModel::YCbCr
+            || self.deblock_mode != DeblockMode::Off
+                && matches!(model, ColorModel::Rgb | ColorModel::Xyb | ColorModel::QYbr)
+            || self.has_artifact_removal())
+            && matches!(
+                self.rows,
+                Rows::Gray8 | Rows::Gray16 | Rows::GrayF32 | Rows::GrayLinearF32
+            )
+    }
+
+    // Preserve the requested transfer and precision on routes that cannot
+    // reconstruct float strips. Never round through an intermediate RGB8 image.
+    fn buffered_float_reader<'a>(
         &self,
-        vec: alloc::vec::Vec<u8>,
+        input: alloc::borrow::Cow<'a, [u8]>,
+        stop: &dyn Stop,
     ) -> Result<ScanlineReader<'a>> {
-        use crate::types::Subsampling;
-        use alloc::borrow::Cow;
-
-        let (mcu_height, color_model, native) = self.source_header(&vec, &enough::Unstoppable)?;
-        let mut config_no_crop = self.buffered_fallback_config(color_model);
-        config_no_crop.crop_region = None;
-        if native {
-            config_no_crop.output_target = OutputTarget::Native16;
-            if matches!(
-                color_model,
-                color_model::ColorModel::Cmyk | color_model::ColorModel::Ycck
-            ) {
-                config_no_crop.output_format = Some(PixelFormat::Cmyk);
-            }
-        }
-        let result = config_no_crop.decode(&vec, Unstoppable)?;
-        let vis_w = result.width();
-        let vis_h = result.height();
-        let num_components = result.format().num_channels() as u8;
-        if native {
-            let mut reader = ScanlineReader::from_native_result(Cow::Owned(vec), result)?;
-            self.apply_crop(&mut reader, vis_w, vis_h, mcu_height)?;
-            return Ok(reader);
-        }
-        let pixels = result
-            .into_pixels_u8()
-            .ok_or_else(|| Error::internal("expected u8 pixel data for scanline crop"))?;
-
-        let mut reader = ScanlineReader::new_buffered_cow(
-            Cow::Owned(vec),
-            vis_w,
-            vis_h,
-            num_components,
+        let header = self.source_header(&input, stop)?;
+        let mut cfg = self.clone();
+        cfg.row_layout = None;
+        cfg.output_format = Some(self.rows.pixel());
+        let image = cfg.decode_dyn(&input, stop)?;
+        let mut reader = ScanlineReader::new_buffered(
+            input,
+            image.width(),
+            image.height(),
+            header.num_components,
             Subsampling::S444,
-            pixels,
-            color_model,
+            Vec::new(),
+            header.color_model,
         );
-        self.apply_crop(&mut reader, vis_w, vis_h, mcu_height)?;
+        reader.buffer_float(
+            image
+                .into_pixels_f32()
+                .ok_or_else(|| Error::internal("expected float pixels"))?,
+        );
         Ok(reader)
+    }
+
+    // Select Y or filtered gray before buffering. Converting clipped RGB
+    // back to luma would change the samples of a YCbCr image.
+    fn buffered_fallback_config(&self, model: color_model::ColorModel) -> Self {
+        let mut config = self.clone();
+        config.output_format = Some(
+            if model == color_model::ColorModel::Gray || self.buffer_gray(model) {
+                PixelFormat::Gray
+            } else {
+                PixelFormat::Rgb
+            },
+        );
+        config.output_target = OutputTarget::Srgb8;
+        config.rows = if config.output_format == Some(PixelFormat::Gray) {
+            Rows::Gray8
+        } else {
+            Rows::Rgb8
+        };
+        config
+    }
+
+    /// MCU row height (max vertical sampling factor x 8), colour model, chroma
+    /// sampling shape, and native-precision status of the source, from a
+    /// header-only probe. The MCU height resolves user crop regions on the
+    /// scanline transform paths (the pre-transform sampling factors, as before);
+    /// the model and shape are decided at SOF, so they match every decode path.
+    pub(crate) fn source_header(&self, data: &[u8], stop: &dyn Stop) -> Result<SourceHeader> {
+        let mut parser = JpegParser::with_strictness(
+            data,
+            self.max_pixels,
+            self.max_memory,
+            None,
+            self.strictness,
+            self.alloc_pref,
+        )?;
+        parser.read_header_with_stop(stop)?;
+        #[cfg(feature = "fast-restoration")]
+        let coeff_grid_bytes = {
+            let mcu_w = u64::from(parser.width).div_ceil(u64::from(parser.shape.max_h) * 8);
+            let mcu_h = u64::from(parser.height).div_ceil(u64::from(parser.shape.max_v) * 8);
+            let blocks_per_mcu: u64 = parser.components[..parser.num_components as usize]
+                .iter()
+                .map(|c| u64::from(c.h_samp_factor) * u64::from(c.v_samp_factor))
+                .sum();
+            mcu_w
+                .saturating_mul(mcu_h)
+                .saturating_mul(blocks_per_mcu)
+                .saturating_mul(128)
+        };
+        Ok(SourceHeader {
+            num_components: parser.num_components,
+            mcu_height: parser.shape.max_v as usize * 8,
+            color_model: parser.color_model,
+            #[cfg(feature = "fast-restoration")]
+            chroma: parser.shape.chroma,
+            #[cfg(feature = "fast-restoration")]
+            coeff_grid_bytes,
+            native: parser.precision != 8
+                || parser.mode == JpegMode::Lossless
+                || self.output_target == OutputTarget::Native16,
+        })
     }
 
     /// Compute wave-parallel state from scan data without creating a reader.
@@ -1752,16 +1632,14 @@ impl DecodeConfig {
     /// eligible. `is_wave_only` is true when the wave decode can serve all
     /// output paths (box filter 4:2:0).
     ///
-    /// This is the core computation shared by [`try_wave_parallel`] and the
-    /// owned-data path.
     #[cfg(feature = "parallel")]
     fn compute_wave_state(
         &self,
-        scan_data: &parser::ParsedScanData<'_>,
+        scan_data: &parser::ParsedScanData,
+        data: &[u8],
         mcu_height: usize,
     ) -> Result<Option<(fused_parallel::WaveParallelState, bool)>> {
-        use fused_parallel::{WaveParallelState, build_huffman_tables_from_scan_data};
-        use rst_scan::{compute_segments, scan_rst_markers};
+        use fused_parallel::WaveParallelState;
 
         if scan_data.precision != 8 || self.output_target == OutputTarget::Native16 {
             return Ok(None);
@@ -1774,11 +1652,11 @@ impl DecodeConfig {
         }
 
         // The wave kernels run the clamped integer IDCT and never deblock. The
-        // strip honours the output target (the unclamped IDCT under f32
-        // targets) and the Boundary4Tap filter, so a reader served from the
+        // strip honours the output target (the unclamped IDCT or float
+        // reconstruction under every f32 target) and the Boundary4Tap filter, so a reader served from the
         // wave under either would return rows that depend on the thread
         // count. Those readers stay on the strip, wave-only and planar alike.
-        if self.output_target.needs_unclamped_idct() || self.deblock_mode != DeblockMode::Off {
+        if self.output_target.is_f32() || self.deblock_mode != DeblockMode::Off {
             return Ok(None);
         }
 
@@ -1794,21 +1672,21 @@ impl DecodeConfig {
         let Some(layout) = plan.mcu_kernel() else {
             return Ok(None);
         };
-        let is_wave_only = self.wave_only_reader
-            && matches!(self.chroma_upsampling, ChromaUpsampling::NearestNeighbor)
+        let is_wave_only = matches!(self.chroma_upsampling, ChromaUpsampling::NearestNeighbor)
             && matches!(
                 layout,
                 color_model::ChromaLayout::H2V1 | color_model::ChromaLayout::H2V2
             );
-        if !is_wave_only && plan.model == color_model::ColorModel::Rgb {
+        if !is_wave_only
+            && (self.row_layout.is_some() || plan.model == color_model::ColorModel::Rgb)
+        {
             return Ok(None);
         }
-        let Some(kernel) = plan.model.row_kernel(
-            crate::color::planes::Layout8::Rgb,
-            self.effective_idct_method(),
-        ) else {
-            return Ok(None);
-        };
+        let idct_method = scan_data.resolve_idct_method(self.effective_idct_method());
+        let kernel = plan
+            .model
+            .row_kernel(crate::color::planes::Layout8::Rgb, idct_method)
+            .expect("mcu_kernel models always have an Rgb RowKernel");
 
         let max_h = scan_data.h_samp[..num_comps]
             .iter()
@@ -1826,7 +1704,7 @@ impl DecodeConfig {
         let total_mcus = mcu_cols * mcu_rows;
 
         // MCU-row alignment check
-        if ri % mcu_cols != 0 {
+        if ri % mcu_cols != 0 || ri / mcu_cols > 8 {
             return Ok(None);
         }
 
@@ -1834,65 +1712,51 @@ impl DecodeConfig {
             return Ok(None);
         }
 
-        // Scan for RST markers
-        let expected_markers = total_mcus / ri;
-        let entropy_data = &scan_data.data[scan_data.scan_data_start..];
-        let rst_result = scan_rst_markers(entropy_data, expected_markers);
-
-        if rst_result.markers.is_empty() {
-            return Ok(None);
-        }
-
-        let (seg_starts, seg_ends) = compute_segments(&rst_result.markers, rst_result.entropy_end);
-        let num_segments = seg_starts.len();
-
+        let num_segments = total_mcus.div_ceil(ri);
         if num_segments < 4 {
             return Ok(None);
         }
 
-        // Build scan_comps from table_mapping
-        let scan_comps: Vec<(usize, u8, u8)> = (0..num_comps)
-            .map(|i| {
-                let (dc, ac) = scan_data.table_mapping[i];
-                (i, dc as u8, ac as u8)
-            })
-            .collect();
-
-        // Build Huffman tables
-        let (dc_tables, ac_tables) = build_huffman_tables_from_scan_data(scan_data, &scan_comps);
-
-        // Determine wave size: balance parallelism, load balancing, and memory
-        let num_threads = rayon::current_num_threads();
+        // Charge padded component widths, including the extra chroma row
+        // in 4:2:2. All wave allocations follow admission, even the index.
         let width = scan_data.width as usize;
-        let mcu_w = max_h * 8;
-        let mcu_h = max_v * 8;
-        let mcu_cols_wave = (width + mcu_w - 1) / mcu_w;
-        let mcu_rows_per_ri = ri / mcu_cols_wave;
-        let pixel_rows_per_seg = mcu_rows_per_ri * mcu_h;
-        let seg_rgb_bytes = pixel_rows_per_seg * width * 3;
-
-        // Cap wave_buf at ~6 MB to reduce peak memory vs full-buffer decode.
-        const WAVE_BUF_TARGET_BYTES: usize = 6 * 1024 * 1024;
-        let max_wave_by_mem = WAVE_BUF_TARGET_BYTES
-            .checked_div(seg_rgb_bytes)
-            .map(|n| n.max(1))
-            .unwrap_or(num_segments);
-
-        // 2x oversubscription for load balancing, capped by memory budget
-        let wave_size = (num_threads * 2)
-            .max(4)
-            .min(num_segments)
-            .min(max_wave_by_mem);
+        let strip_bytes = 2
+            * mcu_cols
+            * 64
+            * (0..num_comps)
+                .map(|i| scan_data.h_samp[i] as usize * scan_data.v_samp[i] as usize)
+                .sum::<usize>();
+        let packed = self.row_layout.map_or(0, |l| l.bytes_per_pixel());
+        let seg_bytes = (ri / mcu_cols) * strip_bytes.max(packed * width * 8 * max_v);
+        let Some(wave_size) = wave_size_within(
+            seg_bytes,
+            rayon::current_num_threads(),
+            num_segments,
+            self.max_memory,
+        ) else {
+            return Ok(None);
+        };
+        let peak = (wave_size * seg_bytes) as u64
+            + fused_parallel::wave_overhead(width, strip_bytes, wave_size, num_segments);
+        if self.max_memory != 0 && peak > self.max_memory {
+            return Ok(None);
+        }
+        let entropy_data = &data[scan_data.scan_data_start..];
+        let Some((seg_starts, seg_ends)) = rst_scan::wave_segments(
+            entropy_data,
+            num_segments,
+            self.strictness.recovers_data_errors(),
+        )?
+        else {
+            return Ok(None);
+        };
 
         let wave_state = WaveParallelState::new(
             scan_data,
             seg_starts,
             seg_ends,
-            scan_comps,
-            dc_tables,
-            ac_tables,
             self.strictness,
-            self.effective_idct_method(),
+            idct_method,
             kernel,
             wave_size,
         )?;
@@ -1900,101 +1764,44 @@ impl DecodeConfig {
         Ok(Some((wave_state, is_wave_only)))
     }
 
-    /// Try to create a wave-parallel scanline reader.
-    ///
-    /// Returns `Ok(Some(reader))` if wave parallel is eligible and activated,
-    /// `Ok(None)` to fall through to the sequential streaming path.
-    ///
-    /// Eligibility: baseline 4:2:0, box filter, MCU-row-aligned DRI, enough segments.
-    #[cfg(feature = "parallel")]
-    fn try_wave_parallel<'a>(
-        &self,
-        scan_data: &parser::ParsedScanData<'a>,
-        mcu_height: usize,
-    ) -> Result<Option<WaveResult<'a>>> {
-        let Some((wave_state, is_wave_only)) = self.compute_wave_state(scan_data, mcu_height)?
-        else {
-            return Ok(None);
-        };
-
-        let width = scan_data.width;
-        let height = scan_data.height;
-
-        if is_wave_only {
-            // Wave-only reader: both RGB and planar served from wave decode
-            let mut reader = ScanlineReader::new_wave_parallel(scan_data.data, wave_state);
-            self.apply_crop(&mut reader, width, height, mcu_height)?;
-            Ok(Some(WaveResult::WaveOnly(reader)))
-        } else {
-            // Return wave state for caller to attach to sequential reader
-            Ok(Some(WaveResult::WaveState(wave_state)))
-        }
-    }
-
-    /// Creates a scanline reader that applies a DCT-domain transform.
-    ///
-    /// Does a full coefficient decode + transform, then creates a reader
-    /// that streams pixels from the transformed coefficients.
-    /// Fallback for deblock modes that need coefficient access (Knusperli, Auto at low Q).
+    /// Knusperli needs access to the full set of coefficients.
     /// Runs full `decode()` then wraps the result in a buffered `ScanlineReader`.
     fn scanline_reader_deblock_fallback<'a>(
         &self,
-        data: &'a [u8],
+        input: alloc::borrow::Cow<'a, [u8]>,
         stop: &dyn Stop,
+        inbound_offers: RequestOffers<'_>,
     ) -> Result<ScanlineReader<'a>> {
-        let (_, color_model, _) = self.source_header(data, stop)?;
-        let result = self
-            .buffered_fallback_config(color_model)
-            .decode(data, stop)?;
-        let (vis_w, vis_h, num_ch) = (
-            result.width(),
-            result.height(),
-            result.format().num_channels() as u8,
-        );
-        let pixels = result
-            .into_pixels_u8()
-            .ok_or_else(|| Error::internal("expected u8 pixels from deblock fallback"))?;
-        Ok(ScanlineReader::new_buffered(
+        let data = input.as_ref();
+        #[cfg(feature = "fast-restoration")]
+        crate::restoration::validate_scanline_config(self, inbound_offers)?;
+        let header = self.source_header(data, stop)?;
+        let config = self.buffered_fallback_config(header.color_model);
+        let result = config.decode_reporting_with_offers(
             data,
-            vis_w,
-            vis_h,
-            num_ch,
-            Subsampling::S444,
-            pixels,
-            color_model,
-        ))
-    }
-
-    /// Owned-data variant of deblock fallback.
-    fn scanline_reader_deblock_fallback_owned<'a>(
-        &self,
-        data: alloc::vec::Vec<u8>,
-    ) -> Result<ScanlineReader<'a>> {
-        let (_, color_model, _) = self.source_header(&data, &enough::Unstoppable)?;
-        let result = self
-            .buffered_fallback_config(color_model)
-            .decode(&data, Unstoppable)?;
-        let (vis_w, vis_h, num_ch) = (
-            result.width(),
-            result.height(),
-            result.format().num_channels() as u8,
-        );
+            stop,
+            None,
+            None,
+            None,
+            None,
+            inbound_offers,
+        )?;
+        let (vis_w, vis_h) = (result.width(), result.height());
         let pixels = result
             .into_pixels_u8()
             .ok_or_else(|| Error::internal("expected u8 pixels from deblock fallback"))?;
-        Ok(ScanlineReader::new_buffered_cow(
-            alloc::borrow::Cow::Owned(data),
+        let reader = ScanlineReader::new_buffered(
+            input,
             vis_w,
             vis_h,
-            num_ch,
+            header.num_components,
             Subsampling::S444,
             pixels,
-            color_model,
-        ))
+            header.color_model,
+        );
+        Ok(reader)
     }
 
-    /// Transform path for borrowed data.
-    ///
     /// Transforms are applied in the pixel domain by decode() (issue #149:
     /// the DCT-domain transform shifted content and desynced chroma for
     /// non-MCU-aligned subsampled images, and diverged from the upright
@@ -2002,10 +1809,20 @@ impl DecodeConfig {
     /// reader so the scanline path matches decode() exactly.
     fn scanline_reader_with_transform<'a>(
         &self,
-        data: &'a [u8],
+        input: alloc::borrow::Cow<'a, [u8]>,
         stop: &dyn Stop,
     ) -> Result<ScanlineReader<'a>> {
-        let (mcu_height, color_model, native) = self.source_header(data, stop)?;
+        let data = input.as_ref();
+        let SourceHeader {
+            num_components,
+            mcu_height,
+            color_model,
+            native,
+            ..
+        } = self.source_header(data, stop)?;
+        if !native && self.wants_float_rows() && num_components <= 3 {
+            return self.buffered_float_reader(input, stop);
+        }
         let mut config_no_crop = self.buffered_fallback_config(color_model);
         config_no_crop.crop_region = None;
         if native {
@@ -2020,10 +1837,8 @@ impl DecodeConfig {
         let result = config_no_crop.decode(data, stop)?;
         let vis_w = result.width();
         let vis_h = result.height();
-        let num_components = result.format().num_channels() as u8;
         if native {
-            let mut reader =
-                ScanlineReader::from_native_result(alloc::borrow::Cow::Borrowed(data), result)?;
+            let mut reader = ScanlineReader::from_native_result(input, result)?;
             self.apply_crop(&mut reader, vis_w, vis_h, mcu_height)?;
             return Ok(reader);
         }
@@ -2032,7 +1847,7 @@ impl DecodeConfig {
             .ok_or_else(|| Error::internal("expected u8 pixel data for scanline crop"))?;
 
         let mut reader = ScanlineReader::new_buffered(
-            data,
+            input,
             vis_w,
             vis_h,
             num_components,
@@ -2103,6 +1918,8 @@ impl DecodeConfig {
         data: &[u8],
         transform: crate::lossless::LosslessTransform,
         stop: &dyn Stop,
+        observer: Option<&dyn how_far::Pulse>,
+        inbound_offers: RequestOffers<'_>,
     ) -> Result<DecodeResult> {
         let mut upright = self.clone();
         upright.auto_orient = false;
@@ -2112,7 +1929,15 @@ impl DecodeConfig {
         // EXIF extras handling matches the pre-#149 transform path: with
         // auto_orient disabled on the inner decode, the user's own preserve
         // config applies — EXIF is kept only when the caller asked for it.
-        let mut result = upright.decode_dyn(data, stop)?;
+        let mut result = upright.decode_reporting_with_offers(
+            data,
+            stop,
+            None,
+            None,
+            None,
+            observer,
+            inbound_offers,
+        )?;
         result.apply_pixel_transform(transform);
 
         if let Some(crop_region) = self.crop_region {
@@ -2135,6 +1960,15 @@ impl DecodeConfig {
     /// into caller-provided buffers.
     pub fn decode(&self, data: &[u8], stop: impl Stop) -> Result<DecodeResult> {
         self.decode_dyn(data, &stop)
+    }
+
+    pub(super) fn decode_with_inbound_offers(
+        &self,
+        data: &[u8],
+        stop: &dyn Stop,
+        inbound_offers: RequestOffers<'_>,
+    ) -> Result<DecodeResult> {
+        self.decode_reporting_with_offers(data, stop, None, None, None, None, inbound_offers)
     }
 
     /// Decode with cancellation and progress.
@@ -2174,7 +2008,8 @@ impl DecodeConfig {
             })
             .unwrap_or(false);
         if native_frame
-            || self.output_target == OutputTarget::Native16
+            || self.word_output()
+            || self.has_artifact_removal()
             || self.compute_effective_transform_from_data(data)
                 != crate::lossless::LosslessTransform::None
         {
@@ -2256,11 +2091,60 @@ impl DecodeConfig {
         data: &[u8],
         stop: &dyn Stop,
         progress: Option<&dyn how_far::Report>,
-        mut scan_phase: Option<&mut Option<how_far::Child<'_>>>,
+        scan_phase: Option<&mut Option<how_far::Child<'_>>>,
         output_started: Option<&core::cell::Cell<bool>>,
         observer: Option<&dyn how_far::Pulse>,
     ) -> Result<DecodeResult> {
+        self.decode_reporting_with_offers(
+            data,
+            stop,
+            progress,
+            scan_phase,
+            output_started,
+            observer,
+            EMPTY_REQUEST_OFFERS,
+        )
+    }
+
+    #[cfg_attr(not(feature = "fast-restoration"), allow(unused_variables))]
+    fn decode_reporting_with_offers(
+        &self,
+        data: &[u8],
+        stop: &dyn Stop,
+        progress: Option<&dyn how_far::Report>,
+        mut scan_phase: Option<&mut Option<how_far::Child<'_>>>,
+        output_started: Option<&core::cell::Cell<bool>>,
+        observer: Option<&dyn how_far::Pulse>,
+        inbound_offers: RequestOffers<'_>,
+    ) -> Result<DecodeResult> {
         stop.check()?;
+        if let Some(output) = &self.output {
+            let cfg = self.prepare_output(output, data, stop)?;
+            let mut result = cfg.decode_reporting_with_offers(
+                data,
+                stop,
+                progress,
+                scan_phase,
+                output_started,
+                observer,
+                inbound_offers,
+            )?;
+            if output.bounded() {
+                for chunk in result
+                    .pixels_f32
+                    .iter_mut()
+                    .flat_map(|v| v.chunks_mut(16384))
+                {
+                    stop.check()?;
+                    for sample in chunk {
+                        *sample = sample.clamp(0., 1.);
+                    }
+                }
+            }
+            return Ok(result);
+        }
+        #[cfg(feature = "fast-restoration")]
+        crate::restoration::validate_config(self, inbound_offers)?;
         // Track whether we force-preserved EXIF just for auto_orient
         let forced_exif = self.auto_orient && !self.preserve.exif;
         let preserve = if self.auto_orient {
@@ -2302,7 +2186,13 @@ impl DecodeConfig {
             if let Some(started) = output_started {
                 started.set(true);
             }
-            let result = self.decode_upright_then_orient(data, effective_transform, stop)?;
+            let result = self.decode_upright_then_orient(
+                data,
+                effective_transform,
+                stop,
+                observer,
+                inbound_offers,
+            )?;
             if let Some(progress) = progress {
                 progress.advance(u64::from(result.height()));
                 stop.check()?;
@@ -2329,7 +2219,12 @@ impl DecodeConfig {
                 break;
             }
         }
-        if native_frame || self.output_target == OutputTarget::Native16 {
+        if self.has_artifact_removal() && native_frame {
+            return Err(Error::unsupported_feature(
+                "artifact removal requires an 8-bit DCT JPEG",
+            ));
+        }
+        if native_frame || self.word_output() {
             parser.read_header_with_stop(stop)?;
             if let Some(scan) = scan_phase.as_mut().and_then(|phase| phase.take()) {
                 if let Err(error) = scan.finish(how_far::Outcome::Skipped)
@@ -2344,6 +2239,23 @@ impl DecodeConfig {
             }
             let result = self.decode_native(data, &mut parser, stop, progress, forced_exif)?;
             if progress.is_some() {
+                stop.check()?;
+            }
+            return Ok(result);
+        }
+
+        #[cfg(feature = "fast-restoration")]
+        if let Some(spec) = self.restoration {
+            let result = crate::restoration::run_restoration(
+                self,
+                spec,
+                data,
+                stop,
+                observer,
+                inbound_offers,
+            )?;
+            if let Some(progress) = progress {
+                progress.advance(u64::from(result.height()));
                 stop.check()?;
             }
             return Ok(result);
@@ -2389,11 +2301,6 @@ impl DecodeConfig {
         {
             parser.parallel_strategy = self.parallel_strategy;
         }
-        // Propagate force_f32_idct from config (set by dimension-swapping transforms).
-        // Must be set before decode() so can_use_streaming() sees it.
-        if self.force_f32_idct {
-            parser.force_f32_idct = true;
-        }
         let scan_result = parser.decode_with_progress(
             &stop,
             scan_phase
@@ -2431,59 +2338,33 @@ impl DecodeConfig {
         let output_format = self.output_format.unwrap_or(PixelFormat::Rgb);
 
         let mut result = if self.output_target.is_f32() {
-            // f32 output path
-            #[allow(unused_mut)]
-            let mut pixels = if self.deblock_mode != DeblockMode::Off {
-                parser.to_pixels_f32_deblock(
-                    output_format,
-                    self.chroma_upsampling,
-                    self.deblock_mode,
-                    &stop,
-                )?
-            } else {
-                parser.to_pixels_f32(output_format, self.chroma_upsampling, &stop)?
+            // Reconstruct color before adding opaque alpha, so the transfer
+            // and any orientation operate on exactly the same RGB samples.
+            let rgba = matches!(output_format, PixelFormat::Rgba | PixelFormat::RgbaF32)
+                || self.row_layout == Some(zenpixels::SampleLayout::RGBAF32);
+            let render = match output_format {
+                PixelFormat::GrayF32 => PixelFormat::Gray,
+                PixelFormat::RgbF32 | PixelFormat::Rgba | PixelFormat::RgbaF32 => PixelFormat::Rgb,
+                other => other,
             };
-
-            // Apply ICC profile if enabled and the caller explicitly asked
-            // for color correction. Pixels at this point are always RGB
-            // (CMYK/YCCK already converted). moxcms handles the transform
-            // to the user's target color space.
-            //
-            // XYB JPEGs are a special case: the output stage already ran
-            // the inverse XYB → sRGB transform in SIMD, so pixels are
-            // already visibly-correct sRGB. Applying the embedded XYB ICC
-            // profile here would double-transform (the XYB ICC describes
-            // scaled-XYB → sRGB, but pixels are no longer scaled-XYB).
-            // Skip the ICC apply for XYB in all cases.
-            #[cfg(feature = "moxcms")]
-            {
-                let is_xyb = parser.color_model == color_model::ColorModel::Xyb;
-                if let Some(target) = self.correct_color
-                    && !is_xyb
-                    && output_format != PixelFormat::Gray
-                    && let Some(ref icc_profile) = parser.icc_profile
-                {
-                    match apply_icc_transform_f32(
-                        &pixels,
-                        visible_w as usize,
-                        visible_h as usize,
-                        icc_profile,
-                        target,
-                    ) {
-                        Ok(transformed) => pixels = transformed,
-                        Err(_e) => {
-                            #[cfg(debug_assertions)]
-                            eprintln!(
-                                "Warning: ICC f32 transform failed, using original colors: {_e:?}"
-                            );
-                        }
-                    }
-                }
-            }
+            let mut pixels = parser.render_pixels_f32(
+                render,
+                self.chroma_upsampling,
+                self.deblock_mode,
+                self.output_target,
+                &stop,
+            )?;
 
             // Apply sRGB→linear transfer if requested
             if self.output_target.is_linear() {
-                crate::color::icc::srgb_to_linear_inplace(&mut pixels);
+                if self.row_layout.is_some() {
+                    for chunk in pixels.chunks_mut(16384) {
+                        stop.check()?;
+                        linear_srgb::default::srgb_to_linear_extended_slice(chunk);
+                    }
+                } else {
+                    crate::color::icc::srgb_to_linear_inplace(&mut pixels);
+                }
             }
 
             // Apply user crop region (pixel-level crop of decoded buffer)
@@ -2496,13 +2377,31 @@ impl DecodeConfig {
                     resolved.y as usize,
                     resolved.width as usize,
                     resolved.height as usize,
-                    output_format.num_channels(),
+                    render.num_channels(),
                 );
                 (resolved.width, resolved.height)
             } else {
                 (visible_w, visible_h)
             };
 
+            if rgba {
+                let len = crate::foundation::alloc::checked_size_2d(pixels.len() / 3, 4)?;
+                parser.charge_memory(len.saturating_mul(size_of::<f32>()), "opaque float RGBA")?;
+                let mut out =
+                    crate::foundation::alloc::try_alloc_zeroed_f32(len, "opaque float RGBA")?;
+                for (dst, src) in out.chunks_mut(16384).zip(pixels.chunks(12288)) {
+                    stop.check()?;
+                    for (to, &[r, g, b]) in dst
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(src.as_chunks::<3>().0)
+                    {
+                        *to = [r, g, b, 1.];
+                    }
+                }
+                pixels = out;
+            }
             let extras = finalize_extras(parser.take_extras(), data, forced_exif);
             let warnings = parser.take_warnings();
             DecodeResult::new_f32(
@@ -2517,10 +2416,11 @@ impl DecodeConfig {
         } else if self.deblock_mode == DeblockMode::Knusperli {
             // u8 output with Knusperli deblocking: route through f32 deblock path.
             // Knusperli requires raw DCT coefficients, so it must use the coefficient path.
-            let f32_pixels = parser.to_pixels_f32_deblock(
+            let f32_pixels = parser.render_pixels_f32(
                 output_format,
                 self.chroma_upsampling,
                 self.deblock_mode,
+                self.output_target,
                 &stop,
             )?;
             #[allow(unused_mut)]
@@ -2568,8 +2468,7 @@ impl DecodeConfig {
             )?;
 
             // Apply boundary 4-tap deblock as post-processing on interleaved u8 data.
-            // This handles Boundary4Tap, Auto (resolved to Boundary4Tap in streaming),
-            // and AutoStreamable modes. The filter operates per-channel at 8-pixel block
+            // The filter operates per-channel at 8-pixel block
             // boundaries in the RGB domain, using luma DC quant for filter strength.
             if matches!(
                 self.deblock_mode,
@@ -2591,40 +2490,6 @@ impl DecodeConfig {
                     channels,
                     strength,
                 );
-            }
-
-            // Apply ICC profile if enabled and the caller explicitly asked
-            // for color correction. Pixels are always RGB here (CMYK/YCCK
-            // converted earlier in output.rs).
-            //
-            // XYB JPEGs are a special case: the output stage already ran
-            // the inverse XYB → sRGB transform in SIMD, so pixels are
-            // already visibly-correct sRGB. Applying the embedded XYB ICC
-            // profile here would double-transform. Skip for XYB.
-            #[cfg(feature = "moxcms")]
-            {
-                let is_xyb = parser.color_model == color_model::ColorModel::Xyb;
-                if let Some(target) = self.correct_color
-                    && !is_xyb
-                    && output_format != PixelFormat::Gray
-                    && let Some(ref icc_profile) = parser.icc_profile
-                {
-                    match apply_icc_transform(
-                        &pixels,
-                        visible_w as usize,
-                        visible_h as usize,
-                        icc_profile,
-                        target,
-                    ) {
-                        Ok(transformed) => pixels = transformed,
-                        Err(_e) => {
-                            #[cfg(debug_assertions)]
-                            eprintln!(
-                                "Warning: ICC profile transform failed, using original colors: {_e:?}"
-                            );
-                        }
-                    }
-                }
             }
 
             // Apply user crop region (pixel-level crop of decoded buffer)
@@ -2729,6 +2594,20 @@ impl DecodeConfig {
         dst: &mut [u8],
         stop: &dyn Stop,
     ) -> Result<usize> {
+        if let Some(output) = &self.output {
+            let cfg = self.prepare_output(output, data, stop)?;
+            if cfg.output_format != Some(format) || cfg.output_target != OutputTarget::Srgb8 {
+                return Err(Error::unsupported_feature(
+                    "byte destination does not match requested output",
+                ));
+            }
+            return cfg.decode_into_dyn(data, format, dst, stop);
+        }
+        if matches!(self.rows, Rows::Rgb16 | Rows::Gray16) {
+            return Err(Error::unsupported_feature(
+                "byte destination cannot store word rows",
+            ));
+        }
         // Eligibility for the direct path, which decodes straight into `dst`
         // and therefore runs NONE of `decode()`'s post-decode stages.
         //
@@ -2754,16 +2633,11 @@ impl DecodeConfig {
             // `Boundary4Tap`/`AutoStreamable` were previously admitted here and
             // silently discarded (4819 of 18432 bytes wrong at Q25).
             && self.deblock_mode == DeblockMode::Off
+            && !self.has_artifact_removal()
             // Crop is applied to the decoded image. The direct path decoded the
             // WHOLE frame into `dst` and reported the full byte count, so
             // `.crop(..).decode_into(..)` returned the uncropped image.
             && self.crop_region.is_none()
-            // ICC correction runs on the assembled output. Dropping it while
-            // `codec::info::decode_descriptor` stamps the result `Cicp::SRGB`
-            // hands the sink source-gamut pixels labelled sRGB — undetectable
-            // downstream (measured: 17417 of 18432 bytes wrong, max delta 108,
-            // for a Display-P3 source corrected to sRGB).
-            && self.correct_color.is_none()
             && self.output_target == OutputTarget::Srgb8;
 
         if direct_eligible {
@@ -2939,20 +2813,22 @@ impl DecodeConfig {
             }
         }
 
-        // Gray reads need the luma plane, which the wave-only reader does not
-        // keep for YCbCr frames.
-        let mut reader = if format == PixelFormat::Gray {
-            self.for_plane_reads().scanline_reader_stopped(data, stop)?
-        } else {
-            self.scanline_reader_stopped(data, stop)?
+        let layout = match format {
+            PixelFormat::Gray => zenpixels::SampleLayout::GRAY8,
+            PixelFormat::Rgba => zenpixels::SampleLayout::RGBA8,
+            PixelFormat::Bgra => zenpixels::SampleLayout::BGRA8,
+            PixelFormat::Bgr => zenpixels::SampleLayout::BGR8,
+            PixelFormat::Bgrx => zenpixels::SampleLayout::BGRX8,
+            _ => zenpixels::SampleLayout::RGB8,
         };
+        let mut reader = self.for_rows(layout).scanline_reader_stopped(data, stop)?;
         let info = reader.info();
         let width = reader.width() as usize;
         let bpp = format.bytes_per_pixel();
         let row_bytes = width * bpp;
 
         // Reusable single-row buffer
-        let mut row_buf = vec![0u8; row_bytes];
+        let mut row_buf = crate::foundation::alloc::try_alloc_vec(row_bytes, "byte callback row")?;
 
         let mut row_index = 0usize;
         while !reader.is_finished() {
@@ -2984,7 +2860,13 @@ impl DecodeConfig {
     ///
     /// The callback receives a [`RowSliceF32`] borrowing the decoder's internal buffer.
     ///
-    /// Supported formats: [`PixelFormat::RgbaF32`], [`GrayF32`](PixelFormat::GrayF32).
+    /// Supports [`PixelFormat::RgbF32`], [`PixelFormat::RgbaF32`] and [`PixelFormat::GrayF32`].
+    /// A declared output fixes the transfer. Otherwise RGB and RGBA rows
+    /// are linear. Gray rows use the encoded transfer unless the
+    /// output target requests linear light. With an f32
+    /// [`OutputTarget`] on 8-bit DCT frames without deblocking, rows equal
+    /// [`decode`](Self::decode) to [`PixelFormat::Rgb`] or
+    /// [`PixelFormat::Gray`] in the same transfer and precision, bit for bit.
     ///
     /// # Example
     ///
@@ -3023,26 +2905,33 @@ impl DecodeConfig {
         callback: &mut dyn FnMut(RowSliceF32<'_>) -> Result<()>,
         stop: &dyn Stop,
     ) -> Result<ScanlineInfo> {
-        // Validate format is f32-based
-        let floats_per_pixel = match format {
-            PixelFormat::RgbaF32 => 4,
-            PixelFormat::GrayF32 => 1,
+        let (layout, floats_per_pixel) = match format {
+            PixelFormat::RgbaF32 => (zenpixels::SampleLayout::RGBAF32, 4),
+            PixelFormat::RgbF32 => (zenpixels::SampleLayout::RGBF32, 3),
+            PixelFormat::GrayF32 => (zenpixels::SampleLayout::GRAYF32, 1),
             _ => {
                 return Err(Error::unsupported_feature(
-                    "decode_rows_f32() only supports f32 formats (RgbaF32, GrayF32). \
+                    "decode_rows_f32() only supports f32 formats (RgbF32, RgbaF32, GrayF32). \
                      For u8 formats use decode_rows().",
                 ));
             }
         };
-
-        // f32 reads of YCbCr frames need the strip's planes.
-        let mut reader = self.for_plane_reads().scanline_reader_stopped(data, stop)?;
+        let mut cfg = self.for_rows(layout);
+        if layout == zenpixels::SampleLayout::GRAYF32 && self.output_target.is_linear() {
+            cfg.rows = Rows::GrayLinearF32;
+        }
+        let mut reader = cfg.scanline_reader_stopped(data, stop)?;
         let info = reader.info();
+        #[cfg(feature = "parallel")]
+        if reader.deliver_float_wave(callback)? {
+            return Ok(info);
+        }
         let width = reader.width() as usize;
         let row_floats = width * floats_per_pixel;
 
         // Reusable single-row buffer
-        let mut row_buf = vec![0f32; row_floats];
+        let mut row_buf =
+            crate::foundation::alloc::try_alloc_vec(row_floats, "float callback row")?;
 
         let mut row_index = 0usize;
         while !reader.is_finished() {
@@ -3051,7 +2940,17 @@ impl DecodeConfig {
             // Wrap as 1-row ImgRefMut (width = stride in f32 elements)
             let img = ImgRefMut::new(&mut row_buf, row_floats, 1);
             let read = match format {
+                PixelFormat::RgbF32 => reader.read_rows_rgb_f32(img)?,
                 PixelFormat::RgbaF32 => reader.read_rows_rgba_f32(img)?,
+                PixelFormat::GrayF32
+                    if reader
+                        .output_format()
+                        .map_or(self.output_target.is_linear(), |f| {
+                            *f == zenpixels::PixelFormat::GRAYF32_LINEAR
+                        }) =>
+                {
+                    reader.read_rows_gray_linear_f32(img)?
+                }
                 PixelFormat::GrayF32 => reader.read_rows_gray_f32(img)?,
                 _ => unreachable!(),
             };
@@ -3294,10 +3193,10 @@ impl DecodeConfig {
 
         let info = parser.info();
 
-        // XYB images store data differently - not actual YCbCr
-        if info.is_xyb {
+        // XYB and QYbr images store opponent data - not YCbCr
+        if info.is_xyb || info.is_qybr() {
             return Err(Error::unsupported_feature(
-                "YCbCr output not available for XYB images",
+                "YCbCr output not available for XYB/QYbr images",
             ));
         }
 
@@ -3309,7 +3208,7 @@ impl DecodeConfig {
         }
 
         // Get the YCbCr planes directly
-        let (y, cb, cr) = parser.to_ycbcr_planes_f32(self.chroma_upsampling, stop)?;
+        let (y, cb, cr) = parser.render_ycbcr_planes_f32(self.chroma_upsampling, stop)?;
 
         // Pass through ICC profile if present
         let icc_profile = parser.icc_profile.clone();
@@ -3447,7 +3346,7 @@ impl DecodeConfig {
         let (gainmap_range, metadata) = parser.extract_gainmap_early(data)?;
 
         // Create base scanline reader
-        let base_reader = self.scanline_reader(data)?;
+        let base_reader = self.for_rgb8().scanline_reader(data)?;
 
         // Extract extras if preserving metadata
         let extras = if config.preserve_metadata {
@@ -3495,13 +3394,6 @@ impl DecodeConfig {
         self.chroma_upsampling
     }
 
-    /// Gets the configured ICC color-management target space, if any.
-    #[cfg(feature = "moxcms")]
-    #[must_use]
-    pub fn get_correct_color(&self) -> Option<TargetColorSpace> {
-        self.correct_color
-    }
-
     /// Gets the configured metadata preservation settings.
     #[must_use]
     pub fn get_preserve(&self) -> &PreserveConfig {
@@ -3513,7 +3405,47 @@ impl DecodeConfig {
     pub fn get_strictness(&self) -> Strictness {
         self.strictness
     }
+
+    /// Gets the configured neural artifact restoration settings, if any.
+    #[cfg(feature = "fast-restoration")]
+    #[must_use]
+    pub fn get_restoration(&self) -> Option<crate::restoration::Restoration> {
+        self.restoration
+    }
 }
+
+/// Header summary returned by [`DecodeConfig::source_header`].
+pub(crate) struct SourceHeader {
+    num_components: u8,
+    pub(crate) mcu_height: usize,
+    pub(crate) color_model: color_model::ColorModel,
+    #[cfg(feature = "fast-restoration")]
+    pub(crate) chroma: color_model::ChromaLayout,
+    #[cfg(feature = "fast-restoration")]
+    pub(crate) coeff_grid_bytes: u64,
+    pub(crate) native: bool,
+}
+
+/// Unified inbound-offers carrier so `DecodeRequest` and internal decode
+/// plumbing share an identical CFG across all feature combinations.
+#[cfg(feature = "fast-restoration")]
+pub(super) type RequestOffers<'a> = crate::restoration::InboundOffers<'a>;
+
+#[cfg(not(feature = "fast-restoration"))]
+#[derive(Clone, Copy, Default)]
+pub(super) struct RequestOffers<'a>(core::marker::PhantomData<&'a ()>);
+
+#[cfg(feature = "smart-restoration")]
+pub(super) const EMPTY_REQUEST_OFFERS: RequestOffers<'static> =
+    crate::restoration::InboundOffers::None;
+
+#[cfg(all(feature = "fast-restoration", not(feature = "smart-restoration")))]
+pub(super) const EMPTY_REQUEST_OFFERS: RequestOffers<'static> =
+    crate::restoration::InboundOffers::EMPTY;
+
+#[cfg(not(feature = "fast-restoration"))]
+pub(super) const EMPTY_REQUEST_OFFERS: RequestOffers<'static> =
+    RequestOffers(core::marker::PhantomData);
 
 /// The byte range of the gain-map JPEG that every gain-map reader finds in
 /// `data` ([`parser::JpegParser::extract_gainmap_early`]), or `None`.
@@ -3598,9 +3530,97 @@ fn finalize_extras(
     Some(extras)
 }
 
+/// Restart segments per wave: twice the threads (at least four) for load
+/// balance, within a ~6 MB buffer. `None` keeps the strip reader: one segment
+/// alone exceeds that buffer, or the wave exceeds a nonzero `max_memory`.
+#[cfg(feature = "parallel")]
+fn wave_size_within(
+    seg_bytes: usize,
+    num_threads: usize,
+    num_segments: usize,
+    max_memory: u64,
+) -> Option<usize> {
+    const WAVE_BUF_TARGET_BYTES: usize = 6 * 1024 * 1024;
+    let size = (num_threads * 2)
+        .max(4)
+        .min(num_segments)
+        .min(WAVE_BUF_TARGET_BYTES / seg_bytes.max(1));
+    let held = size as u64 * seg_bytes as u64;
+    (size > 0 && (max_memory == 0 || held <= max_memory)).then_some(size)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "fast-restoration")]
+    #[test]
+    fn restoration_selects_gray_before_filtering_rgb() {
+        let cfg = DecodeConfig::new().with_output(Rows::Gray8);
+        let model = color_model::ColorModel::Rgb;
+        assert!(!cfg.buffer_gray(model));
+        let restored = cfg.restoration(crate::restoration::Restoration::fast());
+        assert_eq!(restored.buffered_fallback_config(model).rows, Rows::Gray8);
+        assert_eq!(
+            restored
+                .with_output(Rows::Rgb8)
+                .buffered_fallback_config(model)
+                .rows,
+            Rows::Rgb8
+        );
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn wave_admission_requires_an_aligned_and_supported_frame() {
+        use crate::decode::color_model::ColorModel;
+        let jpeg = EncoderConfig::ycbcr(90., ChromaSubsampling::Quarter)
+            .progressive(false)
+            .restart_mcu_rows_exact(1)
+            .encode_bytes(&vec![128; 512 * 512 * 3], 512, 512, PixelLayout::Rgb8Srgb)
+            .unwrap();
+        let mut parser = JpegParser::new(&jpeg, u64::MAX, None).unwrap();
+        parser.read_header().unwrap();
+        let mut scan = parser.into_scan_data(false).unwrap();
+        let config = DecodeConfig::new().chroma_upsampling(ChromaUpsampling::NearestNeighbor);
+        assert!(
+            config
+                .compute_wave_state(&scan, &jpeg, 16)
+                .unwrap()
+                .is_some()
+        );
+        scan.restart_interval -= 1;
+        assert!(
+            config
+                .compute_wave_state(&scan, &jpeg, 16)
+                .unwrap()
+                .is_none()
+        );
+        scan.restart_interval += 1;
+        scan.color_model = ColorModel::Rgb;
+        assert!(
+            DecodeConfig::new()
+                .compute_wave_state(&scan, &jpeg, 16)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// One segment over the ~6 MB wave buffer, or a wave over a nonzero
+    /// `max_memory`, keeps the strip reader.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn wave_size_within_budgets() {
+        const MB6: usize = 6 * 1024 * 1024;
+        assert_eq!(wave_size_within(1000, 8, 64, 0), Some(16));
+        assert_eq!(wave_size_within(1000, 1, 64, 0), Some(4));
+        assert_eq!(wave_size_within(1000, 8, 5, 0), Some(5));
+        assert_eq!(wave_size_within(MB6 / 3, 8, 64, 0), Some(3));
+        assert_eq!(wave_size_within(MB6, 8, 64, 0), Some(1));
+        assert_eq!(wave_size_within(MB6 + 1, 8, 64, 0), None);
+        assert_eq!(wave_size_within(1000, 8, 64, 16_000), Some(16));
+        assert_eq!(wave_size_within(1000, 8, 64, 15_999), None);
+    }
     use crate::encode::{ChromaSubsampling, EncoderConfig, PixelLayout};
     use enough::Unstoppable;
 
@@ -3692,6 +3712,61 @@ mod tests {
 
         assert_eq!(decoder.output_format, Some(PixelFormat::Rgb));
         assert_eq!(decoder.chroma_upsampling, ChromaUpsampling::Triangle);
+    }
+
+    #[test]
+    fn precise_gray_bytes_match_float_reconstruction() {
+        // Four block rows trigger the first bias update. Exercise the parser's
+        // byte conversion directly, since decode() returns floats for Precise.
+        let input: Vec<u8> = (0..32 * 32).map(|i| (i * 37 % 251) as u8).collect();
+        let jpeg = EncoderConfig::grayscale(65)
+            .progressive(true)
+            .encode_bytes(&input, 32, 32, PixelLayout::Gray8Srgb)
+            .unwrap();
+        let target = OutputTarget::SrgbF32Precise;
+        let floats = Decoder::new()
+            .output_format(PixelFormat::Gray)
+            .output_target(target)
+            .decode(&jpeg, Unstoppable)
+            .unwrap();
+        let expected: Vec<u8> = floats
+            .pixels_f32()
+            .unwrap()
+            .iter()
+            .map(|v| (v * 255.0) as u8)
+            .collect();
+        let mut parser = JpegParser::new(&jpeg, 1024, None).unwrap();
+        parser.decode_mode = parser::DecodeMode::Coefficient;
+        parser.decode(&Unstoppable).unwrap();
+        let bytes = parser
+            .to_pixels(
+                PixelFormat::Gray,
+                ChromaUpsampling::Triangle,
+                target,
+                &Unstoppable,
+            )
+            .unwrap();
+        assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn qybr_f32_to_u8_pixels_path() {
+        let rgb = vec![140u8; 16 * 16 * 3];
+        let jpeg = EncoderConfig::qybr(85.0, crate::encoder::QYbrSubsampling::ByQuarter)
+            .encode_bytes(&rgb, 16, 16, PixelLayout::Rgb8Srgb)
+            .unwrap();
+        let mut parser = JpegParser::new(&jpeg, 1024, None).unwrap();
+        parser.decode_mode = parser::DecodeMode::Coefficient;
+        parser.decode(&Unstoppable).unwrap();
+        let bytes = parser
+            .to_pixels(
+                PixelFormat::Rgb,
+                ChromaUpsampling::Triangle,
+                OutputTarget::SrgbF32Precise,
+                &Unstoppable,
+            )
+            .unwrap();
+        assert_eq!(bytes.len(), 16 * 16 * 3);
     }
 
     #[test]

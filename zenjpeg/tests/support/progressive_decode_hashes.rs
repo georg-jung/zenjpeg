@@ -2,7 +2,7 @@
 //! Native pinned-turbo validation is selected explicitly by the oracle job;
 //! ordinary builds, including i686, verify the same JPEG and RGB bytes in process.
 use sha2::{Digest, Sha256};
-use zenjpeg::decoder::{ChromaUpsampling, Decoder, IdctMethod, OutputTarget, PixelFormat};
+use zenjpeg::decoder::{ChromaUpsampling, Decoder, OutputTarget, PixelFormat};
 use zenjpeg::encoder::{
     ChromaSubsampling, EncoderConfig, OptimizationPreset, PixelLayout, Unstoppable,
 };
@@ -35,7 +35,7 @@ pub fn encode_noise() -> Vec<u8> {
         .quality(50.0)
         .encode_record(false)
         .progressive(true)
-        .optimize_huffman(true);
+        .huffman(true);
     let mut enc = config
         .encode_from_bytes(WIDTH, HEIGHT, PixelLayout::Rgb8Srgb)
         .unwrap();
@@ -50,10 +50,11 @@ pub fn check_noise_decode(jpeg: &[u8]) {
 
 fn check_decode(jpeg: &[u8], width: u32, height: u32, expected: &str) {
     let decoded = Decoder::new()
-        .idct_method(IdctMethod::Libjpeg)
+        .with_output(zenjpeg::decoder::Output::Pixels {
+            format: Some(PixelFormat::Rgb),
+            target: OutputTarget::Srgb8,
+        })
         .chroma_upsampling(ChromaUpsampling::NearestNeighbor)
-        .output_target(OutputTarget::Srgb8)
-        .output_format(PixelFormat::Rgb)
         .decode(jpeg, Unstoppable)
         .unwrap();
     assert_eq!((decoded.width(), decoded.height()), (width, height));

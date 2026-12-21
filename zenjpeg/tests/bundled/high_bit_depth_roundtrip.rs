@@ -174,11 +174,17 @@ fn test_16bit_input_preserves_good_precision() {
 
     // Decode both to f32 for maximum precision comparison
     let decoded_16 = Decoder::new()
-        .output_target(OutputTarget::SrgbF32)
+        .with_output(zenjpeg::decoder::Output::Pixels {
+            format: None,
+            target: OutputTarget::SrgbF32,
+        })
         .decode(&jpeg_16, Unstoppable)
         .expect("decode 16-bit jpeg failed");
     let decoded_8 = Decoder::new()
-        .output_target(OutputTarget::SrgbF32)
+        .with_output(zenjpeg::decoder::Output::Pixels {
+            format: None,
+            target: OutputTarget::SrgbF32,
+        })
         .decode(&jpeg_8, Unstoppable)
         .expect("decode 8-bit jpeg failed");
 
@@ -253,7 +259,10 @@ fn test_f32_decode_recovers_sub_sample_precision() {
 
     // Decode to f32 (high precision path)
     let decoded_f32 = Decoder::new()
-        .output_target(OutputTarget::SrgbF32)
+        .with_output(zenjpeg::decoder::Output::Pixels {
+            format: None,
+            target: OutputTarget::SrgbF32,
+        })
         .decode(&jpeg, Unstoppable)
         .expect("f32 decode failed");
     let f32_red: Vec<f32> = decoded_f32
@@ -307,8 +316,8 @@ fn test_f32_decode_recovers_sub_sample_precision() {
 
 #[test]
 fn test_to_u16_conversion_preserves_precision() {
-    // Verify that DecodedImageF32::to_u16() properly scales to 16-bit
-    // and preserves the 10+ bit precision from the decoder.
+    // Verify that scaling f32 output to 16 bits preserves the 10+ bit
+    // precision from the decoder.
 
     let width = 64;
     let height = 64;
@@ -320,12 +329,14 @@ fn test_to_u16_conversion_preserves_precision() {
 
     let decoder = Decoder::new();
     let decoded_f32 = decoder
-        .output_target(OutputTarget::SrgbF32)
+        .with_output(zenjpeg::decoder::Output::Pixels {
+            format: None,
+            target: OutputTarget::SrgbF32,
+        })
         .decode(&jpeg, Unstoppable)
         .expect("f32 decode failed");
 
     // Convert to u16
-    // TODO: to_u16 migration - DecodeResult doesn't have to_u16(), inline the conversion
     let data_u16: Vec<u16> = decoded_f32
         .pixels_f32()
         .unwrap()
@@ -384,7 +395,10 @@ fn test_gradient_banding_reduced() {
 
     let decoder = Decoder::new();
     let decoded = decoder
-        .output_target(OutputTarget::SrgbF32)
+        .with_output(zenjpeg::decoder::Output::Pixels {
+            format: None,
+            target: OutputTarget::SrgbF32,
+        })
         .decode(&jpeg, Unstoppable)
         .expect("decode failed");
 
@@ -480,7 +494,10 @@ fn test_full_pipeline_8bit_to_f32_precision() {
 
     // Decode to f32
     let decoded_f32 = Decoder::new()
-        .output_target(OutputTarget::SrgbF32)
+        .with_output(zenjpeg::decoder::Output::Pixels {
+            format: None,
+            target: OutputTarget::SrgbF32,
+        })
         .decode(&jpeg, Unstoppable)
         .expect("decode failed");
 
@@ -570,7 +587,10 @@ fn test_quality_affects_precision() {
             .expect("encode should succeed");
 
         let decoded = Decoder::new()
-            .output_target(OutputTarget::SrgbF32)
+            .with_output(zenjpeg::decoder::Output::Pixels {
+                format: None,
+                target: OutputTarget::SrgbF32,
+            })
             .decode(&jpeg, Unstoppable)
             .expect("decode failed");
         let red: Vec<f32> = decoded
@@ -629,11 +649,17 @@ fn test_subsampling_comparison() {
         encode_rgb(width as u32, height as u32, &input, &config_420).expect("420 encode failed");
 
     let decoded_444 = Decoder::new()
-        .output_target(OutputTarget::SrgbF32)
+        .with_output(zenjpeg::decoder::Output::Pixels {
+            format: None,
+            target: OutputTarget::SrgbF32,
+        })
         .decode(&jpeg_444, Unstoppable)
         .expect("444 decode failed");
     let decoded_420 = Decoder::new()
-        .output_target(OutputTarget::SrgbF32)
+        .with_output(zenjpeg::decoder::Output::Pixels {
+            format: None,
+            target: OutputTarget::SrgbF32,
+        })
         .decode(&jpeg_420, Unstoppable)
         .expect("420 decode failed");
 

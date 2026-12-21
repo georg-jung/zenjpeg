@@ -345,9 +345,9 @@ pub(super) fn select_upsample_fn(
     };
     Ok(Some(match (geom.h_ratio, geom.v_ratio) {
         (2, 2) => match chroma_upsampling {
-            // IdctMethod::Libjpeg / LibjpegFast => turbo's fixed rounding bias (H2v2Bias).
+            // IdctMethod::Libjpeg / LibjpegFast / Fractional => turbo's fixed rounding bias.
             ChromaUpsampling::Triangle => {
-                if idct_method.is_libjpeg_exact() {
+                if idct_method.uses_turbo_h2v2_bias() {
                     upsample_h2v2_i16_libjpeg_turbo
                 } else {
                     upsample_h2v2_i16_libjpeg
@@ -374,11 +374,20 @@ pub(super) fn select_upsample_fn(
     }))
 }
 
-/// Select the IDCT function pointer based on method config.
+/// Select the IDCT function pointer based on method config and whether the
+/// row kernel expects centered `Q.3` samples (`QYbr` or `IdctMethod::Fractional`).
 #[inline]
-pub(super) fn select_idct_fn(method: IdctMethod) -> fn(&mut [i32; 64], &mut [i16], usize, u8) {
+pub(super) fn select_idct_fn(
+    method: IdctMethod,
+    q3_idct: bool,
+) -> fn(&mut [i32; 64], &mut [i16], usize, u8) {
+    if q3_idct {
+        return super::super::idct_int::idct_int_tiered_q3;
+    }
     match method {
-        IdctMethod::Libjpeg => super::super::idct_int::idct_int_tiered_libjpeg,
+        IdctMethod::Libjpeg | IdctMethod::Fractional | IdctMethod::Auto => {
+            super::super::idct_int::idct_int_tiered_libjpeg
+        }
         IdctMethod::Jpegli => idct_int_tiered,
         // Never called: `LoopInputs::fast_integer` routes every block (DC-only
         // ones included) to the fused JDCT_IFAST kernel before this pointer.
@@ -605,16 +614,17 @@ pub(crate) fn output_fancy_strip_fused(
     width: usize,
     y_start: usize,
     rows: usize,
-    turbo: bool,
+    ycc_mode: crate::color::ycbcr::YccMode,
     swap_rb: bool,
     cs_cb: &mut [i16],
     cs_cr: &mut [i16],
 ) {
-    use crate::color::ycbcr::rgb_u8_swap_rb_inplace;
+    use crate::color::ycbcr::{YCC_Q3, YCC_TURBO16, YCC_ZUNE14, YccMode, rgb_u8_swap_rb_inplace};
     use crate::decode::upsample::h2v2_colsum_ext_avx2;
 
     let w = c_strip_width;
     let cols = width.min(y_strip_width);
+    let turbo_bias = !matches!(ycc_mode, YccMode::Zune14);
 
     for in_y in 0..c_strip_height {
         let upper = 2 * in_y;
@@ -632,8 +642,8 @@ pub(crate) fn output_fancy_strip_fused(
         h2v2_colsum_ext_avx2(_token, near_cr, &cr[far_a..far_a + w], cs_cr);
         let y_off = upper * y_strip_width;
         let rgb_off = (y_start + upper) * width * 3;
-        if turbo {
-            crate::color::ycbcr::fused_h2v2_fancy_ycbcr_row_avx2::<true>(
+        match ycc_mode {
+            YccMode::Q3 => crate::color::ycbcr::fused_h2v2_fancy_ycbcr_row_avx2::<YCC_Q3>(
                 _token,
                 &y_strip[y_off..y_off + cols],
                 cs_cb,
@@ -642,9 +652,20 @@ pub(crate) fn output_fancy_strip_fused(
                 cols,
                 8,
                 7,
-            );
-        } else {
-            crate::color::ycbcr::fused_h2v2_fancy_ycbcr_row_avx2::<false>(
+            ),
+            YccMode::Turbo16 => {
+                crate::color::ycbcr::fused_h2v2_fancy_ycbcr_row_avx2::<YCC_TURBO16>(
+                    _token,
+                    &y_strip[y_off..y_off + cols],
+                    cs_cb,
+                    cs_cr,
+                    &mut rgb[rgb_off..rgb_off + cols * 3],
+                    cols,
+                    8,
+                    7,
+                )
+            }
+            YccMode::Zune14 => crate::color::ycbcr::fused_h2v2_fancy_ycbcr_row_avx2::<YCC_ZUNE14>(
                 _token,
                 &y_strip[y_off..y_off + cols],
                 cs_cb,
@@ -653,14 +674,14 @@ pub(crate) fn output_fancy_strip_fused(
                 cols,
                 8,
                 7,
-            );
+            ),
         }
         if swap_rb {
             rgb_u8_swap_rb_inplace(&mut rgb[rgb_off..rgb_off + cols * 3]);
         }
 
         // Lower output row (far = row below near). Alternating bias swaps the
-        // rounding taps; turbo keeps (8,7) on both.
+        // rounding taps; turbo/Q3 keeps (8,7) on both.
         let lower = upper + 1;
         if lower >= rows {
             continue;
@@ -669,20 +690,13 @@ pub(crate) fn output_fancy_strip_fused(
         h2v2_colsum_ext_avx2(_token, near_cr, &cr[far_b..far_b + w], cs_cr);
         let y_off = lower * y_strip_width;
         let rgb_off = (y_start + lower) * width * 3;
-        let (bl, br) = if turbo { (8i16, 7i16) } else { (7i16, 8i16) };
-        if turbo {
-            crate::color::ycbcr::fused_h2v2_fancy_ycbcr_row_avx2::<true>(
-                _token,
-                &y_strip[y_off..y_off + cols],
-                cs_cb,
-                cs_cr,
-                &mut rgb[rgb_off..rgb_off + cols * 3],
-                cols,
-                bl,
-                br,
-            );
+        let (bl, br) = if turbo_bias {
+            (8i16, 7i16)
         } else {
-            crate::color::ycbcr::fused_h2v2_fancy_ycbcr_row_avx2::<false>(
+            (7i16, 8i16)
+        };
+        match ycc_mode {
+            YccMode::Q3 => crate::color::ycbcr::fused_h2v2_fancy_ycbcr_row_avx2::<YCC_Q3>(
                 _token,
                 &y_strip[y_off..y_off + cols],
                 cs_cb,
@@ -691,7 +705,29 @@ pub(crate) fn output_fancy_strip_fused(
                 cols,
                 bl,
                 br,
-            );
+            ),
+            YccMode::Turbo16 => {
+                crate::color::ycbcr::fused_h2v2_fancy_ycbcr_row_avx2::<YCC_TURBO16>(
+                    _token,
+                    &y_strip[y_off..y_off + cols],
+                    cs_cb,
+                    cs_cr,
+                    &mut rgb[rgb_off..rgb_off + cols * 3],
+                    cols,
+                    bl,
+                    br,
+                )
+            }
+            YccMode::Zune14 => crate::color::ycbcr::fused_h2v2_fancy_ycbcr_row_avx2::<YCC_ZUNE14>(
+                _token,
+                &y_strip[y_off..y_off + cols],
+                cs_cb,
+                cs_cr,
+                &mut rgb[rgb_off..rgb_off + cols * 3],
+                cols,
+                bl,
+                br,
+            ),
         }
         if swap_rb {
             rgb_u8_swap_rb_inplace(&mut rgb[rgb_off..rgb_off + cols * 3]);
@@ -765,14 +801,22 @@ fn output_fancy_h1v2_strip(
                 &cr[far_row..far_row + cols],
                 &mut rgb[rgb_off..rgb_off + cols * 3],
             );
-            if inputs.turbo_color {
-                crate::color::ycbcr::fused_h1v2_fancy_ycbcr_row_avx2::<true>(
-                    token, y_r, cb_n, cb_f, cr_n, cr_f, out, cols, bias,
-                );
-            } else {
-                crate::color::ycbcr::fused_h1v2_fancy_ycbcr_row_avx2::<false>(
-                    token, y_r, cb_n, cb_f, cr_n, cr_f, out, cols, bias,
-                );
+            match inputs.ycc_mode {
+                crate::color::ycbcr::YccMode::Q3 => {
+                    crate::color::ycbcr::fused_h1v2_fancy_ycbcr_row_avx2::<
+                        { crate::color::ycbcr::YCC_Q3 },
+                    >(token, y_r, cb_n, cb_f, cr_n, cr_f, out, cols, bias);
+                }
+                crate::color::ycbcr::YccMode::Turbo16 => {
+                    crate::color::ycbcr::fused_h1v2_fancy_ycbcr_row_avx2::<
+                        { crate::color::ycbcr::YCC_TURBO16 },
+                    >(token, y_r, cb_n, cb_f, cr_n, cr_f, out, cols, bias);
+                }
+                crate::color::ycbcr::YccMode::Zune14 => {
+                    crate::color::ycbcr::fused_h1v2_fancy_ycbcr_row_avx2::<
+                        { crate::color::ycbcr::YCC_ZUNE14 },
+                    >(token, y_r, cb_n, cb_f, cr_n, cr_f, out, cols, bias);
+                }
             }
             if fused_swap == Some(true) {
                 crate::color::ycbcr::rgb_u8_swap_rb_inplace(out);
@@ -830,13 +874,17 @@ pub(super) struct LoopInputs<'a, 'b> {
     pub idct_v3: Option<archmage::X64V3Token>,
     /// Planes → pixels for the frame's colour model and the output layout.
     pub kernel: RowKernel,
-    /// `IdctMethod::Libjpeg` or `LibjpegFast`: libjpeg-turbo's h2v2 upsampling
-    /// bias and (for a YCbCr kernel) colour tables; the kernel carries the
-    /// same flag. Under `Libjpeg` it also selects the wrap-faithful islow IDCT.
+    /// `YccMode` for YCbCr fused kernels (`Zune14`, `Turbo16`, `Q3`).
+    pub ycc_mode: crate::color::ycbcr::YccMode,
+    /// True when the row kernel expects centered `Q.3` IDCT samples.
+    pub q3_idct: bool,
+    /// `IdctMethod::Libjpeg` / `LibjpegFast` / `Fractional`: turbo's fixed
+    /// h2v2 upsampling bias. Under `Libjpeg` (when `!q3_idct && !fast_integer`),
+    /// also selects the wrap-faithful 16-bit islow IDCT.
     pub turbo_color: bool,
     /// `IdctMethod::LibjpegFast`: every block, DC-only ones included, goes
     /// through the fused JDCT_IFAST kernel (`idct_int_ifast`) instead of
-    /// `idct_fn` and the DC-only shortcuts.
+    /// `idct_fn` and the DC-only shortcuts. Always false when `q3_idct`.
     pub fast_integer: bool,
 }
 
@@ -844,11 +892,12 @@ impl LoopInputs<'_, '_> {
     /// Whether full blocks go through the wrap-faithful 16-bit IDCT (x86-64
     /// with AVX2, libjpeg-turbo colour): DC-only blocks must then take the
     /// matching 16-bit shortcut, or the two paths disagree on corrupt input.
+    /// Callers have already handled `fast_integer` and `q3_idct`.
     #[inline]
     fn w16_idct(&self) -> bool {
         #[cfg(target_arch = "x86_64")]
         {
-            self.turbo_color && !self.fast_integer && self.idct_v3.is_some()
+            self.turbo_color && self.idct_v3.is_some()
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
@@ -866,7 +915,9 @@ impl LoopInputs<'_, '_> {
             return;
         }
         let dc = coeffs[0] as i32 * quant[0] as i32;
-        if self.w16_idct() {
+        if self.q3_idct {
+            super::super::idct_int::idct_int_dc_only_q3(dc, out, stride);
+        } else if self.w16_idct() {
             idct_int_dc_only_w16(dc, out, stride);
         } else {
             idct_int_dc_only(dc, out, stride);
@@ -896,9 +947,12 @@ fn run_block_idct(
     #[cfg(target_arch = "x86_64")]
     if let Some(token) = inputs.idct_v3 {
         use super::super::idct_int::{
-            idct_int_libjpeg, idct_int_libjpeg_streaming_avx2_w16, idct_int_streaming_avx2,
+            idct_int_libjpeg, idct_int_libjpeg_streaming_avx2_w16, idct_int_q3_streaming_avx2_w16,
+            idct_int_streaming_avx2,
         };
-        if inputs.turbo_color {
+        if inputs.q3_idct {
+            idct_int_q3_streaming_avx2_w16(token, coeffs, quant, out, stride);
+        } else if inputs.turbo_color {
             // IdctMethod::Libjpeg: fused dequantize + guarded kernel; the
             // scalar i64 fallback keeps bit-exactness outside the i16 window.
             if !idct_int_libjpeg_streaming_avx2_w16(token, coeffs, quant, out, stride) {
@@ -1026,7 +1080,7 @@ pub(super) fn run_fancy_h2v2_loop(
                         geom.width,
                         y_start,
                         rows,
-                        inputs.turbo_color,
+                        inputs.ycc_mode,
                         swap_rb,
                         &mut bufs.cs_a,
                         &mut bufs.cs_b,
@@ -1168,7 +1222,7 @@ pub(super) fn run_fancy_h2v2_loop(
                     geom.width,
                     y_start,
                     rows,
-                    inputs.turbo_color,
+                    inputs.ycc_mode,
                     swap_rb,
                     &mut bufs.cs_a,
                     &mut bufs.cs_b,
@@ -1328,26 +1382,40 @@ pub(super) fn run_simple_loop(
                     let y_off = r * y_strip_width;
                     let c_off = r * c_strip_width;
                     let rgb_off = (y_start + r) * width * 3;
-                    if inputs.turbo_color {
-                        fused_h2v1_fancy_ycbcr_row_avx2::<true>(
-                            token,
-                            &bufs.y_strip_a[y_off..y_off + cols],
-                            &bufs.cb_a[c_off..c_off + real_cw],
-                            &bufs.cr_a[c_off..c_off + real_cw],
-                            &mut bufs.rgb[rgb_off..rgb_off + cols * 3],
-                            cols,
-                            real_cw,
-                        );
-                    } else {
-                        fused_h2v1_fancy_ycbcr_row_avx2::<false>(
-                            token,
-                            &bufs.y_strip_a[y_off..y_off + cols],
-                            &bufs.cb_a[c_off..c_off + real_cw],
-                            &bufs.cr_a[c_off..c_off + real_cw],
-                            &mut bufs.rgb[rgb_off..rgb_off + cols * 3],
-                            cols,
-                            real_cw,
-                        );
+                    match inputs.ycc_mode {
+                        crate::color::ycbcr::YccMode::Q3 => {
+                            fused_h2v1_fancy_ycbcr_row_avx2::<{ crate::color::ycbcr::YCC_Q3 }>(
+                                token,
+                                &bufs.y_strip_a[y_off..y_off + cols],
+                                &bufs.cb_a[c_off..c_off + real_cw],
+                                &bufs.cr_a[c_off..c_off + real_cw],
+                                &mut bufs.rgb[rgb_off..rgb_off + cols * 3],
+                                cols,
+                                real_cw,
+                            );
+                        }
+                        crate::color::ycbcr::YccMode::Turbo16 => {
+                            fused_h2v1_fancy_ycbcr_row_avx2::<{ crate::color::ycbcr::YCC_TURBO16 }>(
+                                token,
+                                &bufs.y_strip_a[y_off..y_off + cols],
+                                &bufs.cb_a[c_off..c_off + real_cw],
+                                &bufs.cr_a[c_off..c_off + real_cw],
+                                &mut bufs.rgb[rgb_off..rgb_off + cols * 3],
+                                cols,
+                                real_cw,
+                            );
+                        }
+                        crate::color::ycbcr::YccMode::Zune14 => {
+                            fused_h2v1_fancy_ycbcr_row_avx2::<{ crate::color::ycbcr::YCC_ZUNE14 }>(
+                                token,
+                                &bufs.y_strip_a[y_off..y_off + cols],
+                                &bufs.cb_a[c_off..c_off + real_cw],
+                                &bufs.cr_a[c_off..c_off + real_cw],
+                                &mut bufs.rgb[rgb_off..rgb_off + cols * 3],
+                                cols,
+                                real_cw,
+                            );
+                        }
                     }
                     if swap_rb {
                         crate::color::ycbcr::rgb_u8_swap_rb_inplace(
@@ -1455,4 +1523,356 @@ pub(super) fn finalize_streaming(
         })?;
     }
     Ok(())
+}
+
+/// Decode one MCU row of a `C2H2V2` (`2x2, 2x2, 1x1`) baseline QYbr scan into
+/// full-resolution `c0`/`c1` strips and the half-resolution `c2` strip.
+#[allow(clippy::too_many_arguments)]
+fn decode_c2h2v2_mcu_row(
+    decoder: &mut EntropyDecoder<'_, '_>,
+    state: &mut McuRowState,
+    inputs: &LoopInputs<'_, '_>,
+    mcu_cols: usize,
+    full_w: usize,
+    c2_w: usize,
+    c2_data_offset: usize,
+    c0: &mut [i16],
+    c1: &mut [i16],
+    c2: &mut [i16],
+) -> Result<()> {
+    let restart_interval = inputs.restart_interval;
+    for mcu_x in 0..mcu_cols {
+        if restart_interval > 0 && state.mcu_count > 0 && state.mcu_count % restart_interval == 0 {
+            decoder.align_to_byte();
+            if !decoder.read_restart_marker_tolerant(state.next_restart_num)?
+                && state.streaming_truncation_mcu.is_none()
+            {
+                state.streaming_truncation_mcu = Some(state.mcu_count);
+            }
+            state.next_restart_num = (state.next_restart_num + 1) & 7;
+            decoder.reset_dc();
+            state.prev_coeff_counts = [64; 4];
+        }
+
+        for (comp_idx, dc_table, ac_table) in inputs.scan_components {
+            let h_samp = inputs.components[*comp_idx].h_samp_factor as usize;
+            let v_samp = inputs.components[*comp_idx].v_samp_factor as usize;
+            for by in 0..v_samp {
+                for bx in 0..h_samp {
+                    let coeff_count = match decoder.decode_block_into_natural(
+                        &mut state.coeffs,
+                        state.prev_coeff_counts[*comp_idx],
+                        *comp_idx,
+                        *dc_table as usize,
+                        *ac_table as usize,
+                    )? {
+                        ScanRead::Value(c) => c,
+                        ScanRead::EndOfScan | ScanRead::Truncated => {
+                            if state.streaming_truncation_mcu.is_none() {
+                                state.streaming_truncation_mcu = Some(state.mcu_count);
+                            }
+                            state.prev_coeff_counts[*comp_idx] = 64;
+                            state.coeffs = [0i16; DCT_BLOCK_SIZE];
+                            1
+                        }
+                    };
+                    state.prev_coeff_counts[*comp_idx] =
+                        state.prev_coeff_counts[*comp_idx].max(coeff_count);
+
+                    let quant = inputs.quant_tables[*comp_idx];
+                    let (strip, stride, dst_offset) = if *comp_idx == 0 {
+                        (&mut *c0, full_w, (by * 8) * full_w + mcu_x * 16 + bx * 8)
+                    } else if *comp_idx == 1 {
+                        (&mut *c1, full_w, (by * 8) * full_w + mcu_x * 16 + bx * 8)
+                    } else {
+                        (
+                            &mut *c2,
+                            c2_w,
+                            c2_data_offset + (by * 8) * c2_w + mcu_x * 8 + bx * 8,
+                        )
+                    };
+                    if coeff_count <= 1 {
+                        inputs.dc_only_block(
+                            &state.coeffs,
+                            quant,
+                            &mut strip[dst_offset..],
+                            stride,
+                        );
+                    } else {
+                        run_block_idct(
+                            inputs,
+                            &state.coeffs,
+                            quant,
+                            &mut state.dequant_buf,
+                            &mut strip[dst_offset..],
+                            stride,
+                            coeff_count,
+                        );
+                    }
+                }
+            }
+        }
+        state.mcu_count += 1;
+    }
+    Ok(())
+}
+
+/// Upsample one completed `C2H2V2` chroma strip and emit its output pixel rows.
+#[allow(clippy::too_many_arguments)]
+fn emit_c2h2v2_fancy_strip(
+    c0: &[i16],
+    c1: &[i16],
+    c2_ext: &mut [i16],
+    c2_up: &mut [i16],
+    cs_a: &mut [i16],
+    cs_b: &mut [i16],
+    out: &mut [u8],
+    mcu_y: usize,
+    height: usize,
+    full_w: usize,
+    c2_w: usize,
+    downsampled_w: usize,
+    cols: usize,
+    row_bytes: usize,
+    kernel: RowKernel,
+    turbo_color: bool,
+) {
+    const FULL_H: usize = 16;
+    const C2_H: usize = 8;
+    const EXT_H: usize = C2_H + 2;
+
+    fixup_h_padding(c2_ext, downsampled_w, c2_w, EXT_H);
+    upsample_h2v2_strip_ext(
+        c2_ext,
+        c2_w,
+        c2_w,
+        C2_H,
+        c2_up,
+        full_w,
+        full_w,
+        turbo_color,
+        cs_a,
+        cs_b,
+    );
+    let y_start = mcu_y * FULL_H;
+    let rows = FULL_H.min(height.saturating_sub(y_start));
+    for row in 0..rows {
+        let s = row * full_w;
+        let o = (y_start + row) * row_bytes;
+        kernel.row(
+            &c0[s..s + cols],
+            &c1[s..s + cols],
+            &c2_up[s..s + cols],
+            &mut out[o..o + row_bytes],
+        );
+    }
+}
+
+/// Single-pass streaming baseline decoder for `C2H2V2` (`2x2, 2x2, 1x1`) QYbr frames,
+/// where components 0 and 1 are full-resolution (`16 * mcu_cols × 16`) and ONLY
+/// component 2 is 2x2 subsampled (`8 * mcu_cols × 8`).
+#[inline(never)]
+pub(super) fn decode_baseline_streaming_c2h2v2(
+    parser: &mut JpegParser<'_>,
+    scan_components: &[(usize, u8, u8)],
+    stop: &impl enough::Stop,
+    progress: Option<&dyn how_far::Report>,
+) -> Result<Vec<u8>> {
+    let width = parser.width as usize;
+    let height = parser.height as usize;
+    let mcu_cols = width.div_ceil(16);
+    let mcu_rows = height.div_ceil(16);
+    let full_w = mcu_cols * 16;
+    let full_h = 16usize;
+    let c2_w = mcu_cols * 8;
+    let c2_h = 8usize;
+
+    let kernel = parser
+        .color_model
+        .row_kernel(parser.streaming_layout(), parser.idct_method)
+        .expect("C2H2V2 streaming gated on QYbr row kernel");
+    let out_bpp = kernel.layout().bytes_per_pixel();
+    let out_size = checked_size_2d(width, height).and_then(|s| checked_size_2d(s, out_bpp))?;
+    parser.charge_memory(out_size, "pixel output buffer")?;
+
+    let quant_tables: [&[u16; DCT_BLOCK_SIZE]; 3] = core::array::from_fn(|i| {
+        parser.quant_tables[parser.components[i].quant_table_idx as usize]
+            .as_ref()
+            .expect("quant table validated before scan decode")
+    });
+
+    let fancy = !matches!(parser.chroma_upsampling, ChromaUpsampling::NearestNeighbor);
+    let ext_h = if fancy { c2_h + 2 } else { c2_h };
+    let c2_data_offset = if fancy { c2_w } else { 0 };
+    let pref = parser.alloc_pref;
+    let alloc = |n, what| try_alloc_maybeuninit_pref::<i16>(pref, false, n, what);
+
+    let full_size = full_w * full_h;
+    let mut c0_a = alloc(full_size, "C0 strip A")?;
+    let mut c1_a = alloc(full_size, "C1 strip A")?;
+    let mut c2_a = alloc(c2_w * ext_h, "C2 strip A")?;
+    let (mut c0_b, mut c1_b, mut c2_b, mut c2_up, mut cs_a, mut cs_b) = if fancy {
+        (
+            alloc(full_size, "C0 strip B")?,
+            alloc(full_size, "C1 strip B")?,
+            alloc(c2_w * ext_h, "C2 strip B")?,
+            alloc(full_w * full_h, "C2 upsampled")?,
+            alloc(c2_w + 2, "C2 colsum A")?,
+            alloc(c2_w + 2, "C2 colsum B")?,
+        )
+    } else {
+        (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    };
+    let mut out: Vec<u8> = try_alloc_maybeuninit_pref(pref, true, out_size, "output buffer")?;
+
+    let mut decoder = setup_entropy_decoder(parser, scan_components);
+    let mut state = McuRowState::new();
+    let inputs = LoopInputs {
+        scan_components,
+        components: &parser.components,
+        quant_tables: &quant_tables,
+        restart_interval: parser.restart_interval as u32,
+        idct_fn: super::super::idct_int::idct_int_tiered_q3,
+        #[cfg(target_arch = "x86_64")]
+        idct_v3: <archmage::X64V3Token as archmage::SimdToken>::summon(),
+        kernel,
+        ycc_mode: crate::color::ycbcr::YccMode::Turbo16,
+        q3_idct: true,
+        turbo_color: true,
+        fast_integer: false,
+    };
+
+    let row_bytes = width * out_bpp;
+    let cols = width.min(full_w);
+    let downsampled_w = width.div_ceil(2);
+    let downsampled_h = height.div_ceil(2);
+
+    if fancy {
+        for mcu_y in 0..mcu_rows {
+            stop.check()?;
+            decode_c2h2v2_mcu_row(
+                &mut decoder,
+                &mut state,
+                &inputs,
+                mcu_cols,
+                full_w,
+                c2_w,
+                c2_data_offset,
+                &mut c0_b,
+                &mut c1_b,
+                &mut c2_b,
+            )?;
+            if mcu_y == 0 {
+                c2_b.copy_within(c2_w..2 * c2_w, 0);
+            } else {
+                let below_start = (c2_h + 1) * c2_w;
+                c2_a[below_start..below_start + c2_w].copy_from_slice(&c2_b[c2_w..2 * c2_w]);
+                emit_c2h2v2_fancy_strip(
+                    &c0_a,
+                    &c1_a,
+                    &mut c2_a,
+                    &mut c2_up,
+                    &mut cs_a,
+                    &mut cs_b,
+                    &mut out,
+                    mcu_y - 1,
+                    height,
+                    full_w,
+                    c2_w,
+                    downsampled_w,
+                    cols,
+                    row_bytes,
+                    kernel,
+                    inputs.turbo_color,
+                );
+                let last_data = c2_h * c2_w;
+                c2_b[..c2_w].copy_from_slice(&c2_a[last_data..last_data + c2_w]);
+            }
+            core::mem::swap(&mut c0_a, &mut c0_b);
+            core::mem::swap(&mut c1_a, &mut c1_b);
+            core::mem::swap(&mut c2_a, &mut c2_b);
+            if let Some(progress) = progress {
+                progress.advance(1);
+                stop.check()?;
+            }
+        }
+        // Flush the final delayed MCU row (`height > 0` guarantees `mcu_rows >= 1`).
+        let real_rows_in_strip = c2_h.min(downsampled_h.saturating_sub((mcu_rows - 1) * c2_h));
+        if real_rows_in_strip < c2_h {
+            let last_real = c2_data_offset + (real_rows_in_strip - 1) * c2_w;
+            for pad_row in real_rows_in_strip..c2_h {
+                let dst = c2_data_offset + pad_row * c2_w;
+                c2_a.copy_within(last_real..last_real + c2_w, dst);
+            }
+        }
+        let last_data = c2_h * c2_w;
+        let below_start = (c2_h + 1) * c2_w;
+        c2_a.copy_within(last_data..last_data + c2_w, below_start);
+        emit_c2h2v2_fancy_strip(
+            &c0_a,
+            &c1_a,
+            &mut c2_a,
+            &mut c2_up,
+            &mut cs_a,
+            &mut cs_b,
+            &mut out,
+            mcu_rows - 1,
+            height,
+            full_w,
+            c2_w,
+            downsampled_w,
+            cols,
+            row_bytes,
+            kernel,
+            inputs.turbo_color,
+        );
+    } else {
+        for mcu_y in 0..mcu_rows {
+            stop.check()?;
+            decode_c2h2v2_mcu_row(
+                &mut decoder,
+                &mut state,
+                &inputs,
+                mcu_cols,
+                full_w,
+                c2_w,
+                c2_data_offset,
+                &mut c0_a,
+                &mut c1_a,
+                &mut c2_a,
+            )?;
+            let y_start = mcu_y * full_h;
+            let rows = full_h.min(height.saturating_sub(y_start));
+            for row in 0..rows {
+                let s = row * full_w;
+                let c_off = (row / 2).min(c2_h - 1) * c2_w;
+                let o = (y_start + row) * row_bytes;
+                kernel.row_c2_h2(
+                    &c0_a[s..s + cols],
+                    &c1_a[s..s + cols],
+                    &c2_a[c_off..c_off + c2_w],
+                    &mut out[o..o + row_bytes],
+                );
+            }
+            if let Some(progress) = progress {
+                progress.advance(1);
+                stop.check()?;
+            }
+        }
+    }
+
+    let stats = {
+        let stats = DecoderStats::snapshot(&decoder);
+        let _ = decoder;
+        stats
+    };
+    finalize_streaming(parser, stats, &state, mcu_rows, mcu_cols)?;
+    Ok(out)
 }

@@ -8,13 +8,10 @@
 //! Decoder
 //!     │
 //!     ├── Configuration
-//!     │   ├── .output_format()       pixel format (Rgb, Gray, Rgba, ...)
-//!     │   ├── .output_target()       precision/transfer (Srgb8, SrgbF32, LinearF32, ...)
+//!     │   ├── .with_output()         destination, transfer and reconstruction
 //!     │   ├── .chroma_upsampling()   filter method (Triangle, NearestNeighbor, LibjpegCompat)
 //!     │   ├── .fancy_upsampling()    convenience bool
 //!     │   ├── .block_smoothing()     smooth progressive display
-//!     │   ├── .dequant_bias()        Laplacian dequantization
-//!     │   ├── .correct_color()       apply embedded ICC profile
 //!     │   ├── .strictness()          error handling (Strict, Balanced, Lenient)
 //!     │   ├── .strict() / .lenient() convenience shortcuts
 //!     │   ├── .preserve()            metadata preservation
@@ -51,7 +48,6 @@
 use crate::test_utils::generate_checkerboard;
 use enough::Unstoppable;
 use zenjpeg::{
-    color::icc::TargetColorSpace,
     decoder::{
         ChromaUpsampling, DecodeResult, DecodeWarning, Decoder, GainMapHandling, OutputTarget,
         PixelFormat, PreserveConfig, ScanlineReader, Strictness,
@@ -165,12 +161,12 @@ fn basic_decode() {
 // 3. Output format — pixel channel layouts
 // ============================================================================
 
-/// `.output_format()` controls the channel layout of decoded pixels.
+/// `.with_output()` selects the channel layout of decoded pixels.
 #[test]
 fn output_format_rgb() {
     let jpeg = test_jpeg_420();
     let result = Decoder::new()
-        .output_format(PixelFormat::Rgb)
+        .with_output(PixelFormat::Rgb)
         .decode(&jpeg, Unstoppable)
         .unwrap();
     assert_eq!(result.format(), PixelFormat::Rgb);
@@ -183,7 +179,10 @@ fn output_format_rgb() {
 #[test]
 fn output_format_rgba_f32_via_scanline() {
     let jpeg = test_jpeg_420();
-    let mut reader = Decoder::new().scanline_reader(&jpeg).unwrap();
+    let mut reader = Decoder::new()
+        .with_output(zenjpeg::decoder::Rows::RgbaF32)
+        .scanline_reader(&jpeg)
+        .unwrap();
     let (w, h) = (reader.width() as usize, reader.height() as usize);
     let stride = w * 4; // 4 f32s per RGBA pixel
     let mut buf = vec![0.0f32; stride * h];
@@ -196,7 +195,7 @@ fn output_format_rgba_f32_via_scanline() {
 fn output_format_gray() {
     let jpeg = test_jpeg_gray();
     let result = Decoder::new()
-        .output_format(PixelFormat::Gray)
+        .with_output(PixelFormat::Gray)
         .decode(&jpeg, Unstoppable)
         .unwrap();
     assert_eq!(result.format(), PixelFormat::Gray);
@@ -209,11 +208,11 @@ fn output_format_gray() {
 fn output_format_bgr() {
     let jpeg = test_jpeg_420();
     let rgb = Decoder::new()
-        .output_format(PixelFormat::Rgb)
+        .with_output(PixelFormat::Rgb)
         .decode(&jpeg, Unstoppable)
         .unwrap();
     let bgr = Decoder::new()
-        .output_format(PixelFormat::Bgr)
+        .with_output(PixelFormat::Bgr)
         .decode(&jpeg, Unstoppable)
         .unwrap();
     assert_eq!(bgr.format(), PixelFormat::Bgr);
@@ -233,11 +232,11 @@ fn output_format_bgr() {
 fn output_format_bgra() {
     let jpeg = test_jpeg_420();
     let rgb = Decoder::new()
-        .output_format(PixelFormat::Rgb)
+        .with_output(PixelFormat::Rgb)
         .decode(&jpeg, Unstoppable)
         .unwrap();
     let bgra = Decoder::new()
-        .output_format(PixelFormat::Bgra)
+        .with_output(PixelFormat::Bgra)
         .decode(&jpeg, Unstoppable)
         .unwrap();
     assert_eq!(bgra.format(), PixelFormat::Bgra);
@@ -258,11 +257,11 @@ fn output_format_bgra() {
 fn output_format_rgba() {
     let jpeg = test_jpeg_420();
     let rgb = Decoder::new()
-        .output_format(PixelFormat::Rgb)
+        .with_output(PixelFormat::Rgb)
         .decode(&jpeg, Unstoppable)
         .unwrap();
     let rgba = Decoder::new()
-        .output_format(PixelFormat::Rgba)
+        .with_output(PixelFormat::Rgba)
         .decode(&jpeg, Unstoppable)
         .unwrap();
     assert_eq!(rgba.format(), PixelFormat::Rgba);
@@ -282,11 +281,11 @@ fn output_format_rgba() {
 fn output_format_bgrx() {
     let jpeg = test_jpeg_444();
     let bgra = Decoder::new()
-        .output_format(PixelFormat::Bgra)
+        .with_output(PixelFormat::Bgra)
         .decode(&jpeg, Unstoppable)
         .unwrap();
     let bgrx = Decoder::new()
-        .output_format(PixelFormat::Bgrx)
+        .with_output(PixelFormat::Bgrx)
         .decode(&jpeg, Unstoppable)
         .unwrap();
     assert_eq!(bgrx.format(), PixelFormat::Bgrx);
@@ -299,7 +298,7 @@ fn output_format_bgrx() {
 fn output_format_bgr_grayscale() {
     let jpeg = test_jpeg_gray();
     let bgr = Decoder::new()
-        .output_format(PixelFormat::Bgr)
+        .with_output(PixelFormat::Bgr)
         .decode(&jpeg, Unstoppable)
         .unwrap();
     let bgr_px = bgr.pixels_u8().unwrap();
@@ -310,7 +309,7 @@ fn output_format_bgr_grayscale() {
     }
 
     let bgra = Decoder::new()
-        .output_format(PixelFormat::Bgra)
+        .with_output(PixelFormat::Bgra)
         .decode(&jpeg, Unstoppable)
         .unwrap();
     let bgra_px = bgra.pixels_u8().unwrap();
@@ -326,11 +325,11 @@ fn output_format_bgr_grayscale() {
 fn output_format_bgr_fast_444_path() {
     let jpeg = test_jpeg_444();
     let rgb = Decoder::new()
-        .output_format(PixelFormat::Rgb)
+        .with_output(PixelFormat::Rgb)
         .decode(&jpeg, Unstoppable)
         .unwrap();
     let bgra = Decoder::new()
-        .output_format(PixelFormat::Bgra)
+        .with_output(PixelFormat::Bgra)
         .decode(&jpeg, Unstoppable)
         .unwrap();
     let rgb_px = rgb.pixels_u8().unwrap();
@@ -348,11 +347,11 @@ fn output_format_bgr_fast_444_path() {
 fn output_format_bgr_progressive() {
     let jpeg = test_jpeg_progressive();
     let rgb = Decoder::new()
-        .output_format(PixelFormat::Rgb)
+        .with_output(PixelFormat::Rgb)
         .decode(&jpeg, Unstoppable)
         .unwrap();
     let bgr = Decoder::new()
-        .output_format(PixelFormat::Bgr)
+        .with_output(PixelFormat::Bgr)
         .decode(&jpeg, Unstoppable)
         .unwrap();
     let rgb_px = rgb.pixels_u8().unwrap();
@@ -373,7 +372,10 @@ fn output_format_bgr_progressive() {
 fn output_target_srgb8() {
     let jpeg = test_jpeg_420();
     let result = Decoder::new()
-        .output_target(OutputTarget::Srgb8)
+        .with_output(zenjpeg::decoder::Output::Pixels {
+            format: None,
+            target: OutputTarget::Srgb8,
+        })
         .decode(&jpeg, Unstoppable)
         .unwrap();
 
@@ -389,7 +391,10 @@ fn output_target_srgb8() {
 fn output_target_srgb_f32() {
     let jpeg = test_jpeg_420();
     let result = Decoder::new()
-        .output_target(OutputTarget::SrgbF32)
+        .with_output(zenjpeg::decoder::Output::Pixels {
+            format: None,
+            target: OutputTarget::SrgbF32,
+        })
         .decode(&jpeg, Unstoppable)
         .unwrap();
 
@@ -407,7 +412,10 @@ fn output_target_srgb_f32() {
 fn output_target_linear_f32() {
     let jpeg = test_jpeg_420();
     let result = Decoder::new()
-        .output_target(OutputTarget::LinearF32)
+        .with_output(zenjpeg::decoder::Output::Pixels {
+            format: None,
+            target: OutputTarget::LinearF32,
+        })
         .decode(&jpeg, Unstoppable)
         .unwrap();
 
@@ -421,7 +429,10 @@ fn output_target_linear_f32() {
 fn output_target_precise() {
     let jpeg = test_jpeg_420();
     let result = Decoder::new()
-        .output_target(OutputTarget::SrgbF32Precise)
+        .with_output(zenjpeg::decoder::Output::Pixels {
+            format: None,
+            target: OutputTarget::SrgbF32Precise,
+        })
         .decode(&jpeg, Unstoppable)
         .unwrap();
 
@@ -434,7 +445,10 @@ fn output_target_precise() {
 fn output_target_linear_precise() {
     let jpeg = test_jpeg_420();
     let result = Decoder::new()
-        .output_target(OutputTarget::LinearF32Precise)
+        .with_output(zenjpeg::decoder::Output::Pixels {
+            format: None,
+            target: OutputTarget::LinearF32Precise,
+        })
         .decode(&jpeg, Unstoppable)
         .unwrap();
 
@@ -447,12 +461,15 @@ fn output_target_linear_precise() {
 // 5. Dequant bias convenience
 // ============================================================================
 
-/// `.dequant_bias(true)` is shorthand for `SrgbF32Precise`.
+/// `.with_output(zenjpeg::decoder::Output::Pixels{format:None,target:zenjpeg::decoder::OutputTarget::SrgbF32Precise})` is shorthand for `SrgbF32Precise`.
 #[test]
 fn dequant_bias_shortcut() {
     let jpeg = test_jpeg_420();
     let result = Decoder::new()
-        .dequant_bias(true)
+        .with_output(zenjpeg::decoder::Output::Pixels {
+            format: None,
+            target: zenjpeg::decoder::OutputTarget::SrgbF32Precise,
+        })
         .decode(&jpeg, Unstoppable)
         .unwrap();
 
@@ -711,7 +728,10 @@ fn into_pixels_u8() {
 fn into_pixels_f32() {
     let jpeg = test_jpeg_420();
     let result = Decoder::new()
-        .output_target(OutputTarget::SrgbF32)
+        .with_output(zenjpeg::decoder::Output::Pixels {
+            format: None,
+            target: OutputTarget::SrgbF32,
+        })
         .decode(&jpeg, Unstoppable)
         .unwrap();
     let pixels: Vec<f32> = result.into_pixels_f32().unwrap();
@@ -723,7 +743,10 @@ fn into_pixels_f32() {
 fn to_u16_conversion() {
     let jpeg = test_jpeg_420();
     let result = Decoder::new()
-        .output_target(OutputTarget::SrgbF32)
+        .with_output(zenjpeg::decoder::Output::Pixels {
+            format: None,
+            target: OutputTarget::SrgbF32,
+        })
         .decode(&jpeg, Unstoppable)
         .unwrap();
     let u16_pixels: Vec<u16> = result.to_u16().unwrap();
@@ -934,7 +957,10 @@ fn scanline_reader_rgb8() {
 #[test]
 fn scanline_reader_rgbx8() {
     let jpeg = test_jpeg_444();
-    let mut reader = Decoder::new().scanline_reader(&jpeg).unwrap();
+    let mut reader = Decoder::new()
+        .with_output(zenjpeg::decoder::Rows::Rgbx8)
+        .scanline_reader(&jpeg)
+        .unwrap();
 
     let w = reader.width() as usize;
     let h = reader.height() as usize;
@@ -976,7 +1002,10 @@ fn scanline_reader_bgr8() {
     }
 
     // Decode with BGR
-    let mut reader_bgr = Decoder::new().scanline_reader(&jpeg).unwrap();
+    let mut reader_bgr = Decoder::new()
+        .with_output(zenjpeg::decoder::Rows::Bgr8)
+        .scanline_reader(&jpeg)
+        .unwrap();
     let mut bgr = vec![0u8; stride3 * h];
     let mut n = 0;
     while !reader_bgr.is_finished() {
@@ -998,7 +1027,10 @@ fn scanline_reader_bgr8() {
 #[test]
 fn scanline_reader_rgba8() {
     let jpeg = test_jpeg_420();
-    let mut reader = Decoder::new().scanline_reader(&jpeg).unwrap();
+    let mut reader = Decoder::new()
+        .with_output(zenjpeg::decoder::Rows::Rgba8)
+        .scanline_reader(&jpeg)
+        .unwrap();
     let w = reader.width() as usize;
     let h = reader.height() as usize;
     let stride4 = w * 4;
@@ -1038,7 +1070,10 @@ fn scanline_reader_bgra8() {
     }
 
     // BGRA
-    let mut reader_bgra = Decoder::new().scanline_reader(&jpeg).unwrap();
+    let mut reader_bgra = Decoder::new()
+        .with_output(zenjpeg::decoder::Rows::Bgra8)
+        .scanline_reader(&jpeg)
+        .unwrap();
     let stride4 = w * 4;
     let mut bgra = vec![0u8; stride4 * h];
     let mut n = 0;
@@ -1062,7 +1097,10 @@ fn scanline_reader_bgra8() {
 fn scanline_reader_bgrx8() {
     let jpeg = test_jpeg_420();
 
-    let mut reader_a = Decoder::new().scanline_reader(&jpeg).unwrap();
+    let mut reader_a = Decoder::new()
+        .with_output(zenjpeg::decoder::Rows::Bgra8)
+        .scanline_reader(&jpeg)
+        .unwrap();
     let w = reader_a.width() as usize;
     let h = reader_a.height() as usize;
     let stride4 = w * 4;
@@ -1075,7 +1113,10 @@ fn scanline_reader_bgrx8() {
             .unwrap();
     }
 
-    let mut reader_x = Decoder::new().scanline_reader(&jpeg).unwrap();
+    let mut reader_x = Decoder::new()
+        .with_output(zenjpeg::decoder::Rows::Bgrx8)
+        .scanline_reader(&jpeg)
+        .unwrap();
     let mut bgrx = vec![0u8; stride4 * h];
     let mut n = 0;
     while !reader_x.is_finished() {
@@ -1093,7 +1134,10 @@ fn scanline_reader_bgrx8() {
 fn scanline_reader_bgr_grayscale() {
     let jpeg = test_jpeg_gray();
 
-    let mut reader = Decoder::new().scanline_reader(&jpeg).unwrap();
+    let mut reader = Decoder::new()
+        .with_output(zenjpeg::decoder::Rows::Bgr8)
+        .scanline_reader(&jpeg)
+        .unwrap();
     let w = reader.width() as usize;
     let h = reader.height() as usize;
     let stride3 = w * 3;
@@ -1111,7 +1155,10 @@ fn scanline_reader_bgr_grayscale() {
         assert_eq!(chunk[1], chunk[2]);
     }
 
-    let mut reader2 = Decoder::new().scanline_reader(&jpeg).unwrap();
+    let mut reader2 = Decoder::new()
+        .with_output(zenjpeg::decoder::Rows::Bgra8)
+        .scanline_reader(&jpeg)
+        .unwrap();
     let stride4 = w * 4;
     let mut bgra = vec![0u8; stride4 * h];
     let mut n = 0;
@@ -1136,7 +1183,10 @@ fn scanline_reader_bgr_grayscale() {
 #[test]
 fn scanline_reader_rgba_f32() {
     let jpeg = test_jpeg_444();
-    let mut reader = Decoder::new().scanline_reader(&jpeg).unwrap();
+    let mut reader = Decoder::new()
+        .with_output(zenjpeg::decoder::Rows::RgbaF32)
+        .scanline_reader(&jpeg)
+        .unwrap();
 
     let w = reader.width() as usize;
     let h = reader.height() as usize;
@@ -1162,7 +1212,10 @@ fn scanline_reader_rgba_f32() {
 #[test]
 fn scanline_reader_gray8() {
     let jpeg = test_jpeg_gray();
-    let mut reader = Decoder::new().scanline_reader(&jpeg).unwrap();
+    let mut reader = Decoder::new()
+        .with_output(zenjpeg::decoder::Rows::Gray8)
+        .scanline_reader(&jpeg)
+        .unwrap();
 
     assert!(reader.is_grayscale());
     assert_eq!(reader.num_components(), 1);
@@ -1186,7 +1239,10 @@ fn scanline_reader_gray8() {
 #[test]
 fn scanline_reader_gray_f32() {
     let jpeg = test_jpeg_gray();
-    let mut reader = Decoder::new().scanline_reader(&jpeg).unwrap();
+    let mut reader = Decoder::new()
+        .with_output(zenjpeg::decoder::Rows::GrayF32)
+        .scanline_reader(&jpeg)
+        .unwrap();
 
     let w = reader.width() as usize;
     let h = reader.height() as usize;
@@ -1207,7 +1263,10 @@ fn scanline_reader_gray_f32() {
 #[test]
 fn scanline_reader_gray_linear_f32() {
     let jpeg = test_jpeg_gray();
-    let mut reader = Decoder::new().scanline_reader(&jpeg).unwrap();
+    let mut reader = Decoder::new()
+        .with_output(zenjpeg::decoder::Rows::GrayLinearF32)
+        .scanline_reader(&jpeg)
+        .unwrap();
 
     let w = reader.width() as usize;
     let h = reader.height() as usize;
@@ -1232,7 +1291,10 @@ fn scanline_reader_gray_linear_f32() {
 #[test]
 fn scanline_reader_ycbcr_planes() {
     let jpeg = test_jpeg_444();
-    let mut reader = Decoder::new().scanline_reader(&jpeg).unwrap();
+    let mut reader = Decoder::new()
+        .with_output(zenjpeg::decoder::Rows::YcbcrF32)
+        .scanline_reader(&jpeg)
+        .unwrap();
 
     let w = reader.width() as usize;
     let h = reader.height() as usize;
@@ -1352,24 +1414,6 @@ fn block_smoothing() {
 }
 
 // ============================================================================
-// 25. Apply ICC
-// ============================================================================
-
-/// `.correct_color()` enables ICC profile application.
-/// (Actual transform requires cms feature; without it, this is a no-op.)
-#[test]
-fn correct_color_toggle() {
-    let jpeg = test_jpeg_with_icc();
-    let result = Decoder::new()
-        .correct_color(Some(TargetColorSpace::Srgb))
-        .decode(&jpeg, Unstoppable);
-    assert!(result.is_ok());
-
-    let result = Decoder::new().decode(&jpeg, Unstoppable);
-    assert!(result.is_ok());
-}
-
-// ============================================================================
 // 26. GainMap handling
 // ============================================================================
 
@@ -1447,7 +1491,7 @@ fn decoded_extras() {
 fn decode_grayscale() {
     let jpeg = test_jpeg_gray();
     let result = Decoder::new()
-        .output_format(PixelFormat::Gray)
+        .with_output(PixelFormat::Gray)
         .decode(&jpeg, Unstoppable)
         .unwrap();
 
@@ -1476,7 +1520,7 @@ fn decode_progressive() {
 /// Same decoder config can decode multiple images.
 #[test]
 fn config_reuse() {
-    let decoder = Decoder::new().output_format(PixelFormat::Rgb);
+    let decoder = Decoder::new().with_output(PixelFormat::Rgb);
 
     let jpeg_a = test_jpeg_420();
     let jpeg_b = test_jpeg_444();

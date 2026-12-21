@@ -11,10 +11,8 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use clap::ValueEnum;
-use zenjpeg::deblock::{BoundaryStrength, filter_plane_boundary_4tap};
 use zenjpeg::decoder::{
-    DecodeConfig, OutputTarget, PreserveConfig, SegmentType, Strictness, Subsampling,
-    TargetColorSpace,
+    DeblockMode, DecodeConfig, OutputTarget, PreserveConfig, SegmentType, Strictness, Subsampling,
 };
 use zenjpeg::detect::content::{DeblockAction, classify_from_probe, recommend_deblock};
 use zenjpeg::detect::{self, QualityScale};
@@ -207,11 +205,13 @@ fn process_inner(
 }
 
 /// What `--strip` (and `--apply-icc`, which replaces the profile) removes.
+/// An XYB file keeps its profile: the encoder writes the XYB profile as its
+/// only one, and decoders need it to read the colours.
 fn strip_mask(args: &ProcessArgs) -> crate::strip::StripMask {
     let (exif, icc, xmp, gain_maps) = args.strip_mask();
     crate::strip::StripMask {
         exif,
-        icc: icc || args.apply_icc.is_some(),
+        icc: (icc || args.apply_icc.is_some()) && !args.xyb,
         xmp,
         gain_maps,
     }
@@ -434,18 +434,34 @@ fn run_lossy(
     let (quality, subsampling) = determine_encode_params(args, &probe)?;
 
     // Step 3: Decode
-    let need_deblock = args.deblock != DeblockArg::Off;
+    let deblock_mode = resolve_deblock_mode(args.deblock, &probe);
     // XYB wants linear-f32 input end-to-end (sRGB → linear conversion happens
-    // in the decoder rather than the encoder). The RgbF32Linear input path to
-    // `EncoderConfig::xyb` was broken until zenjpeg commit 04e5e5da (Known Bug
-    // #7) — fixed, so this can route through f32 again.
-    let decode_to_f32 = need_deblock || args.xyb;
+    // in the decoder rather than the encoder). Deblocking also uses the
+    // decoder's f32 component-plane filter so filtering runs on the source
+    // JPEG's true 8x8 DCT grid in [0, 255] before orientation, ICC, crop,
+    // resize, and pad.
+    let decode_to_f32 = deblock_mode != DeblockMode::Off || args.xyb;
 
     let mut decoder = DecodeConfig::new().preserve(PreserveConfig::all());
-    if decode_to_f32 {
-        decoder = decoder.output_target(OutputTarget::LinearF32);
+    if deblock_mode != DeblockMode::Off {
+        decoder = decoder.deblock(deblock_mode);
     }
-    decoder = decoder.correct_color(args.apply_icc.map(|t| convert_icc_target(t)));
+    let source_icc = match args.apply_icc {
+        Some(IccTargetArg::Srgb) => crate::icc::source_profile(&decoder, data)?,
+        None => None,
+    };
+    if decode_to_f32 {
+        // With a profile to convert, decode encoded samples and let the
+        // conversion linearize.
+        decoder = decoder.with_output(zenjpeg::decoder::Output::Pixels {
+            format: None,
+            target: if source_icc.is_some() {
+                OutputTarget::SrgbF32
+            } else {
+                OutputTarget::LinearF32
+            },
+        });
+    }
     // `DecodeConfig` auto-orients by default: `--orient keep` must say so.
     // The decoder applies the EXIF orientation first, then the user's
     // `--rotate` / `--flip`.
@@ -499,6 +515,9 @@ fn run_lossy(
         let mut pixels_f32 = result
             .into_pixels_f32()
             .context("expected f32 decode output")?;
+        if let Some(icc) = &source_icc {
+            pixels_f32 = crate::icc::rgbf32_to_linear_srgb(&pixels_f32, width, height, icc)?;
+        }
 
         // Apply source crop from layout
         if let Some(ref lr) = layout_result
@@ -534,16 +553,6 @@ fn run_lossy(
             height = height + pad.top + pad.bottom;
         }
 
-        if need_deblock {
-            apply_deblock(
-                &mut pixels_f32,
-                width as usize,
-                height as usize,
-                &probe,
-                args,
-            );
-        }
-
         let jpeg = if let Some((band, metric)) = search_target(args) {
             let (q_lo, q_hi) = args.resolve_quality_range()?;
             let seed = match quality {
@@ -567,7 +576,6 @@ fn run_lossy(
                 metric,
                 (q_lo, q_hi),
                 seed,
-                false,
                 args.attempts,
                 |q| {
                     let q_typed = Quality::ApproxJpegli(q);
@@ -611,6 +619,9 @@ fn run_lossy(
             .pixels_u8()
             .context("expected u8 decode output")?
             .to_vec();
+        if let Some(icc) = &source_icc {
+            pixels_u8 = crate::icc::rgb8_to_srgb(&pixels_u8, width, height, icc)?;
+        }
 
         // Apply source crop from layout
         if let Some(ref lr) = layout_result
@@ -664,7 +675,6 @@ fn run_lossy(
                 metric,
                 (q_lo, q_hi),
                 seed,
-                false, // u8 path candidates are sRGB JPEGs — no CMS needed
                 args.attempts,
                 |q| {
                     let q_typed = Quality::ApproxJpegli(q);
@@ -1151,14 +1161,6 @@ fn convert_subsampling(sub: SubsamplingArg) -> ChromaSubsampling {
     }
 }
 
-fn convert_icc_target(target: IccTargetArg) -> TargetColorSpace {
-    match target {
-        IccTargetArg::Srgb => TargetColorSpace::Srgb,
-        IccTargetArg::P3 => TargetColorSpace::DisplayP3,
-        IccTargetArg::Rec2020 => TargetColorSpace::Rec2020,
-    }
-}
-
 fn clamp_quality(quality: Quality, min_q: f32, max_q: f32) -> Quality {
     match quality {
         Quality::ApproxJpegli(v) => Quality::ApproxJpegli(v.clamp(min_q, max_q)),
@@ -1242,7 +1244,8 @@ fn build_encoder_config(
         config = config.progressive(ProgressiveScanMode::ProgressiveSearch);
     }
     if args.sharp_yuv {
-        config = config.sharp_yuv(true);
+        config =
+            config.downsampling_method(zenjpeg::encoder::DownsamplingMethod::GammaAwareIterative);
     }
     if args.blur > 0.0 {
         config = config.pre_blur(args.blur);
@@ -1401,7 +1404,7 @@ fn transform_secondary(
     let mut decoder = DecodeConfig::new()
         .preserve(PreserveConfig::all())
         .auto_orient(false)
-        .output_format(if gray {
+        .with_output(if gray {
             PixelFormat::Gray
         } else {
             PixelFormat::Rgb
@@ -1454,46 +1457,24 @@ fn transform_secondary(
 // Deblock
 // ============================================================================
 
-fn apply_deblock(
-    pixels: &mut [f32],
-    width: usize,
-    height: usize,
-    probe: &detect::JpegProbe,
-    args: &ProcessArgs,
-) {
-    let content = classify_from_probe(probe);
-
-    let action = match args.deblock {
-        DeblockArg::Boundary => DeblockAction::Boundary4Tap,
-        DeblockArg::On | DeblockArg::Off => {
-            // `On` runs the auto-recommender; `Off` never gets here (caller gates on
-            // `args.deblock != Off`), but keep the match exhaustive.
+/// Resolve the decoder [`DeblockMode`] for the requested CLI setting and probe.
+///
+/// Filtering happens inside `zenjpeg`'s decoder on the source JPEG's 8x8 DCT
+/// block grid (in [0, 255] component space), before orientation, ICC
+/// conversion, cropping, resizing, or padding.
+pub(crate) fn resolve_deblock_mode(arg: DeblockArg, probe: &detect::JpegProbe) -> DeblockMode {
+    match arg {
+        DeblockArg::Off => DeblockMode::Off,
+        DeblockArg::Boundary => DeblockMode::Boundary4Tap,
+        DeblockArg::On => {
+            let content = classify_from_probe(probe);
             let zero_ac_frac = estimate_zero_ac_frac(probe);
-            let rec = recommend_deblock(probe, content, zero_ac_frac);
-            rec.action
-        }
-    };
-
-    if !matches!(action, DeblockAction::Boundary4Tap) {
-        return;
-    }
-
-    let dc_quant = probe.dqt_tables.first().map(|t| t.values[0]).unwrap_or(1);
-    let strength = BoundaryStrength::from_dc_quant(dc_quant);
-    let num_channels = 3;
-
-    for ch in 0..num_channels {
-        let mut plane: Vec<f32> = pixels
-            .iter()
-            .skip(ch)
-            .step_by(num_channels)
-            .copied()
-            .collect();
-
-        filter_plane_boundary_4tap(&mut plane, width, height, strength);
-
-        for (i, &val) in plane.iter().enumerate() {
-            pixels[i * num_channels + ch] = val;
+            match recommend_deblock(probe, content, zero_ac_frac).action {
+                DeblockAction::Skip => DeblockMode::Off,
+                // Content-aware deblocking uses Boundary4Tap (matching zenjpeg's
+                // DeblockMode::Auto; Knusperli remains explicit-only).
+                DeblockAction::Boundary4Tap | DeblockAction::Knusperli => DeblockMode::Boundary4Tap,
+            }
         }
     }
 }

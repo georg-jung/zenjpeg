@@ -14,9 +14,7 @@ use zenpixels::{
 use crate::error::{Error, ErrorKind};
 use crate::types::PixelFormat;
 
-use super::info::{
-    decode_descriptor, needs_plane_reads, populate_info_from_jpeg_extras, to_image_info,
-};
+use super::info::{decode_descriptor, populate_info_from_jpeg_extras, to_image_info};
 use super::streaming::JpegStreamingDecoder;
 
 #[cfg(feature = "controlled-decode")]
@@ -119,8 +117,40 @@ impl JpegDecoderConfig {
     ///
     /// Delegates to [`DecodeConfig::deblock()`](crate::decoder::DecodeConfig::deblock).
     /// See [`DeblockMode`](crate::decoder::DeblockMode) for available modes.
+    ///
+    /// On zencodec `streaming_decoder()` and `push_decoder()`, 8-bit
+    /// `Boundary4Tap`, `Auto`, and `AutoStreamable` stream row by row. When an
+    /// `F32` pixel format is requested with any non-`Off` deblocking mode,
+    /// streaming and push decode buffer the full frame via `decode()` so f32
+    /// component-plane deblocking matches bit-for-bit across all entry points
+    /// (enforcing the same `max_memory_bytes` and `max_output_bytes` limits).
     pub fn with_deblock(mut self, mode: crate::decode::DeblockMode) -> Self {
         self.inner = self.inner.deblock(mode);
+        self
+    }
+
+    /// Configure optional neural JPEG artifact removal powered by `zensr`.
+    ///
+    /// Delegates to [`DecodeConfig::restoration()`](crate::decoder::DecodeConfig::restoration).
+    /// Pass [`Restoration::fast()`](crate::restoration::Restoration::fast),
+    /// [`Restoration::smart()`](crate::restoration::Restoration::smart) (with
+    /// `smart-restoration`), or `None` to disable.
+    ///
+    /// On `decode()`, the restoration [`Summary`](crate::restoration::Summary)
+    /// (and, with `smart-restoration`, any newly computed
+    /// `Vec<WindowOffer>`) are attached to [`DecodeOutput`] as typed extras
+    /// (`output.extras::<zenjpeg::restoration::Summary>()`).
+    ///
+    /// `streaming_decoder()`, `push_decoder()`, and incremental decode buffer
+    /// the full upright frame upfront when restoration is enabled.
+    /// `GainMapRender::ReconstructHdr` and controlled decode reject restoration
+    /// explicitly.
+    #[cfg(feature = "fast-restoration")]
+    pub fn with_restoration(
+        mut self,
+        restoration: impl Into<Option<crate::restoration::Restoration>>,
+    ) -> Self {
+        self.inner = self.inner.restoration(restoration);
         self
     }
 
@@ -211,36 +241,54 @@ impl zencodec::decode::DecoderConfig for JpegDecoderConfig {
         compute: &zencodec::estimate::ComputeEnvironment,
     ) -> zencodec::estimate::ResourceEstimate {
         use zencodec::estimate::{ResourceEstimate, ThreadingInformation};
-        // Mirror the codec's `estimate_encode_resources` shape, sourcing the
-        // peak (output buffer + MCU strips, plus full-frame coeff storage for
-        // progressive/subsampled) and wall time from `heuristics::estimate_decode`.
-        // Decode is serial by default (the `parallel` fast paths are opt-in via
-        // restart segments); report SERIAL and let `at_cores` scale time.
-        //
-        // `estimate_decode` keys the output-buffer size off a `PixelFormat`, so
-        // map the negotiated descriptor's bytes-per-pixel to the closest format.
-        let format = match image.pixel_format().layout().bytes_per_pixel() {
-            1 | 2 => PixelFormat::Gray,
-            4 | 8 => PixelFormat::Rgba,
-            _ => PixelFormat::Rgb,
-        };
-        let e = crate::heuristics::estimate_decode(image.width(), image.height(), format);
-        // The model counts one byte per sample. U16 exits hold one more byte per
-        // sample in their output buffer.
-        let wide_output = if image.pixel_format().layout().sample() == SampleType::U16 {
-            u64::from(image.width())
-                .saturating_mul(u64::from(image.height()))
-                .saturating_mul(image.pixel_format().layout().bytes_per_pixel() as u64 / 2)
-        } else {
-            0
-        };
-        ResourceEstimate::new(
-            e.peak_memory_bytes.saturating_add(wide_output),
-            e.time_ms as u64,
-        )
-        .with_peak_memory_bytes_max(e.peak_memory_bytes_max.saturating_add(wide_output))
-        .with_threading(ThreadingInformation::SERIAL)
-        .at_cores(compute.cores())
+        let layout = image.pixel_format().layout();
+        let bpp = layout.bytes_per_pixel();
+        let e = crate::heuristics::decode_layout(
+            image.width(),
+            image.height(),
+            bpp,
+            layout.sample() == SampleType::F32,
+            false,
+        );
+        // Buffered decode paths hold 32x32-padded i16 coefficients and f32
+        // sample planes for up to 4 source components, plus native interleaved
+        // and converted output buffers (2x frame buffer).
+        let padded_pixels = u64::from(image.width())
+            .next_multiple_of(32)
+            .saturating_mul(u64::from(image.height()).next_multiple_of(32));
+        let buffered_planes = padded_pixels.saturating_mul(4 * (2 + 4));
+        let frame_bytes = u64::from(image.width())
+            .saturating_mul(u64::from(image.height()))
+            .saturating_mul((bpp as u64).max(4));
+        let buffered_bound = buffered_planes.saturating_add(frame_bytes.saturating_mul(2));
+        let peak_max = e.peak_memory_bytes_max.max(buffered_bound);
+        #[cfg(feature = "fast-restoration")]
+        if let Some(spec) = self.inner.restoration {
+            let (peak, peak_max, time_ms, threads) =
+                crate::restoration::estimate_zencodec_resources(
+                    &self.inner,
+                    spec,
+                    image.width(),
+                    image.height(),
+                    bpp as u64,
+                    e.peak_memory_bytes,
+                    peak_max,
+                    e.time_ms,
+                );
+            let threading = if threads > 1 {
+                ThreadingInformation::parallel(threads)
+            } else {
+                ThreadingInformation::SERIAL
+            };
+            return ResourceEstimate::new(peak, time_ms)
+                .with_peak_memory_bytes_max(peak_max)
+                .with_threading(threading)
+                .at_cores(compute.cores());
+        }
+        ResourceEstimate::new(e.peak_memory_bytes, e.time_ms as u64)
+            .with_peak_memory_bytes_max(peak_max)
+            .with_threading(ThreadingInformation::SERIAL)
+            .at_cores(compute.cores())
     }
 
     fn job<'a>(self) -> Self::Job<'a> {
@@ -418,8 +466,10 @@ impl<'a> zencodec::decode::DecodeJob<'a> for JpegDecodeJob {
         if let Some(stop) = &self.stop {
             stop.check().map_err(Error::from)?;
         }
-        #[cfg_attr(not(feature = "metadata"), allow(unused_mut))]
         let mut image_info = to_image_info(&info);
+        if !image_info.supplements.gain_map && super::info::jpeg_headers_indicate_gain_map(data) {
+            image_info.supplements.gain_map = true;
+        }
         #[cfg(feature = "metadata")]
         if let Ok(probe) = crate::detect::probe(data) {
             image_info = image_info.with_source_encoding_details(probe);
@@ -444,6 +494,9 @@ impl<'a> zencodec::decode::DecodeJob<'a> for JpegDecodeJob {
         // Header probes deliberately retain Unknown.
         stop.check().map_err(Error::from)?;
         super::info::populate_complete_container_scope(data, &mut image_info);
+        if !image_info.supplements.gain_map && super::info::jpeg_headers_indicate_gain_map(data) {
+            image_info.supplements.gain_map = true;
+        }
         stop.check().map_err(Error::from)?;
         #[cfg(feature = "metadata")]
         if let Ok(probe) = crate::detect::probe(data) {
@@ -462,8 +515,7 @@ impl<'a> zencodec::decode::DecodeJob<'a> for JpegDecodeJob {
         if let Some(stop) = &self.stop {
             stop.check().map_err(Error::from)?;
         }
-        let native_format =
-            decode_descriptor(&[], &info, self.config.inner.correct_color.as_ref())?;
+        let native_format = decode_descriptor(&[], &info, self.config.cmyk_handling)?;
         let mut w = info.dimensions.width;
         let mut h = info.dimensions.height;
 
@@ -490,6 +542,7 @@ impl<'a> zencodec::decode::DecodeJob<'a> for JpegDecodeJob {
         data: Cow<'a, [u8]>,
         preferred: &[ZenPixelFormat],
     ) -> Result<Self::Dec, Self::Error> {
+        self.check_restoration_compatibility()?;
         self.check_input_size(&data)?;
         Ok(JpegDecoder {
             config: self.config,
@@ -519,6 +572,7 @@ impl<'a> zencodec::decode::DecodeJob<'a> for JpegDecodeJob {
         preferred: &[ZenPixelFormat],
     ) -> Result<Self::StreamDec, Self::Error> {
         {
+            self.check_restoration_compatibility()?;
             self.check_input_size(&data)?;
             let cfg = build_decode_config(
                 &self.config.inner,
@@ -528,7 +582,7 @@ impl<'a> zencodec::decode::DecodeJob<'a> for JpegDecodeJob {
                 self.policy.as_ref(),
             );
             // read_info borrows data temporarily and returns owned JpegInfo.
-            let mut header = read_job_info(&self.config.inner, &data, self.policy.as_ref())?;
+            let mut header = read_job_info(&cfg, &data, self.policy.as_ref())?;
             // Streaming pixels use full-file orientation selection, including
             // post-scan EXIF. Report that same packet rather than header-only EXIF.
             if cfg.preserve.exif {
@@ -542,8 +596,40 @@ impl<'a> zencodec::decode::DecodeJob<'a> for JpegDecodeJob {
                 info = info.with_orientation(zencodec::Orientation::Identity);
             }
 
-            let descriptor =
-                decode_descriptor(preferred, &header, self.config.inner.correct_color.as_ref())?;
+            let raw_cmyk = is_raw_cmyk(self.config.cmyk_handling, header.num_components);
+            let descriptor = decode_descriptor(preferred, &header, self.config.cmyk_handling)?;
+
+            if raw_cmyk
+                || (descriptor.layout().sample() == zenpixels::SampleType::F32
+                    && f32_needs_full_decode(&header, cfg.deblock_mode, cfg.has_artifact_removal()))
+            {
+                use zencodec::decode::Decode as _;
+                let mcu_height = match header.subsampling {
+                    crate::types::Subsampling::S420 | crate::types::Subsampling::S440 => 16,
+                    _ => 8,
+                };
+                let stop = self.stop.clone();
+                let output = self.decoder(data, preferred)?.decode()?;
+                let info = output.info().clone().with_progressive(matches!(
+                    header.mode,
+                    crate::types::JpegMode::Progressive
+                        | crate::types::JpegMode::ArithmeticProgressive
+                ));
+                let buf = output.into_buffer();
+                let descriptor = buf.format().clone();
+                return Ok(JpegStreamingDecoder {
+                    source: super::streaming::StreamingSource::Buffered(buf),
+                    origin: info.source_color.color_origin(),
+                    info,
+                    descriptor,
+                    row_buf: aligned_vec::AVec::new(4),
+                    current_row: 0,
+                    native_planar: false,
+                    mcu_height,
+                    precision: header.precision,
+                    stop,
+                });
+            }
 
             let cfg = if descriptor.layout().sample() == zenpixels::SampleType::F32 {
                 cfg.output_target(crate::decode::OutputTarget::LinearF32)
@@ -553,19 +639,20 @@ impl<'a> zencodec::decode::DecodeJob<'a> for JpegDecodeJob {
                 cfg
             };
 
-            // scanline_reader_cow accepts both Borrowed and Owned data.
-            // When Owned, the reader stores the Vec internally.
-            let reader = if needs_plane_reads(&descriptor) {
-                cfg.for_plane_reads().scanline_reader_cow(data)?
-            } else {
-                cfg.scanline_reader_cow(data)?
-            };
+            let stop: &dyn enough::Stop = self
+                .stop
+                .as_ref()
+                .map_or(&enough::Unstoppable as &dyn enough::Stop, |s| s);
+            stop.check().map_err(Error::from)?;
+            let reader = cfg
+                .for_adapter(descriptor.layout(), header.precision)
+                .scanline_reader_cow_checked(data, stop)?;
             info.width = reader.width();
             info.height = reader.height();
             let mcu_height = reader.luma_rows_per_mcu();
 
             Ok(JpegStreamingDecoder {
-                reader,
+                source: super::streaming::StreamingSource::Scanline(reader),
                 origin: info.source_color.color_origin(),
                 info,
                 descriptor,
@@ -630,9 +717,8 @@ impl JpegDecodeJob {
         self,
         preferred: &[ZenPixelFormat],
     ) -> Result<super::incremental::JpegIncrementalDecoder, At<CodecError>> {
-        let can_try_stream = self.config.inner.correct_color.is_none()
-            && !self.config.inner.force_f32_idct
-            && self.config.inner.crop_region.is_none()
+        self.check_restoration_compatibility()?;
+        let can_try_stream = self.config.inner.crop_region.is_none()
             && self.config.inner.decode_transform.is_none()
             && self.crop_hint.is_none()
             && !will_auto_orient(self.orientation)
@@ -643,6 +729,7 @@ impl JpegDecodeJob {
             )
             && self.config.inner.output_target == crate::decode::OutputTarget::Srgb8
             && self.config.inner.deblock_mode == crate::decode::DeblockMode::Off
+            && !self.config.inner.has_artifact_removal()
             && !preferred.iter().any(|p| {
                 p.layout().sample() != zenpixels::SampleType::U8
                     || !matches!(
@@ -702,6 +789,22 @@ impl JpegDecodeJob {
         }
     }
 
+    /// Reject decode job configurations that conflict with neural restoration
+    /// upfront across one-shot, streaming, push, and incremental routes.
+    fn check_restoration_compatibility(&self) -> Result<(), Error> {
+        if self.config.inner.has_artifact_removal()
+            && matches!(
+                self.gain_map_render,
+                zencodec::gainmap::GainMapRender::ReconstructHdr { .. }
+            )
+        {
+            return Err(Error::unsupported_feature(
+                "neural artifact restoration is not supported with GainMapRender::ReconstructHdr",
+            ));
+        }
+        Ok(())
+    }
+
     /// Check input data size against limits.
     fn check_input_size(&self, data: &[u8]) -> Result<(), Error> {
         self.limits
@@ -735,12 +838,8 @@ impl JpegDecodeJob {
     }
 }
 
-/// Native streaming push_decoder using ScanlineReader.
-///
-/// Decodes MCU rows on the fly and pushes them into the sink, avoiding the
-/// full-image allocation that `helpers::copy_decode_to_sink` requires.
-/// Peak memory is reduced from full image size to one MCU-row strip
-/// (typically 8 or 16 rows × width × bytes-per-pixel).
+/// Push MCU rows directly to the sink when possible. Raw CMYK and some
+/// f32 requests need the full-frame reconstruction path.
 fn push_decoder_native<'a>(
     job: JpegDecodeJob,
     data: Cow<'a, [u8]>,
@@ -756,6 +855,7 @@ fn push_decoder_native<'a>(
     // slice only needs scope-local lifetime — both Cow::Borrowed and
     // Cow::Owned work since `data` is owned by the function body.
     let data_ref: &[u8] = &data;
+    job.check_restoration_compatibility()?;
     job.check_input_size(data_ref)?;
 
     // Build decode config with limits, crop, orientation, policy
@@ -771,16 +871,6 @@ fn push_decoder_native<'a>(
         .stop
         .as_ref()
         .map_or(&enough::Unstoppable as &dyn enough::Stop, |s| s);
-    if cfg!(feature = "moxcms")
-        && cfg.correct_color.is_some()
-        && job
-            .policy
-            .as_ref()
-            .is_some_and(|p| p.allow_icc == Some(false))
-    {
-        stop.check().map_err(Error::from)?;
-        return Err(Error::policy_rejected("push color correction requires ICC extraction").into());
-    }
     let header = match cfg.read_full_info_preserving(
         data_ref,
         &metadata_preserve(job.policy.as_ref()),
@@ -798,10 +888,16 @@ fn push_decoder_native<'a>(
 
     // Raw CMYK output for 4-component JPEGs: the streaming ScanlineReader has
     // no raw-CMYK output path, so fall back to the buffered Decode::decode()
-    // path (which honors CmykHandling::Passthrough via PixelFormat::Cmyk)
-    // and hand the full frame to the sink in one strip.
-    if matches!(job.config.cmyk_handling, CmykHandling::Passthrough) && header.num_components == 4 {
-        return push_decoder_via_full_decode(job, data, sink, lossless_to_orientation(transform));
+    // path (which honors CmykHandling::Passthrough via PixelFormat::Cmyk,
+    // including explicit CMYK8 narrowing on deep frames).
+    if is_raw_cmyk(job.config.cmyk_handling, header.num_components) {
+        return push_decoder_via_full_decode(
+            job,
+            data,
+            preferred,
+            sink,
+            lossless_to_orientation(transform),
+        );
     }
 
     // ── Direct fast path ──────────────────────────────────────────────────
@@ -812,29 +908,27 @@ fn push_decoder_native<'a>(
     //   - ScanlineReader's `buffered_rgb` Vec allocation (~width*height*3 B)
     //   - The bulk memcpy from buffered_rgb into the sink (~3-4 ms at 4K)
     //   - The duplicate header parse inside `cfg.scanline_reader()`
-    let descriptor =
-        decode_descriptor(preferred, &header, job.config.inner.correct_color.as_ref())?;
-    // The direct buffer and scanline routes do not promise that a requested
-    // ICC transform was applied. Refuse before lending any output storage.
-    if cfg!(feature = "moxcms")
-        && cfg.correct_color.is_some()
-        && !header.is_xyb
-        && header.icc_profile.is_some()
-        && descriptor.layout().order().is_rgb_family()
+    let descriptor = decode_descriptor(preferred, &header, job.config.cmyk_handling)?;
+
+    if descriptor.layout().sample() == SampleType::F32
+        && f32_needs_full_decode(&header, cfg.deblock_mode, cfg.has_artifact_removal())
     {
-        return Err(Error::unsupported_feature(
-            "ICC conversion is unavailable for push JPEG decoding",
-        )
-        .into());
+        return push_decoder_via_full_decode(
+            job,
+            data,
+            preferred,
+            sink,
+            lossless_to_orientation(transform),
+        );
     }
+
     let mut begun = false;
     if let Some(direct_format) = direct_path_pixel_format(&descriptor, header.num_components)
         && job.crop_hint.is_none()
         && transform == crate::lossless::LosslessTransform::None
-        && !matches!(
-            cfg.deblock_mode,
-            crate::decode::DeblockMode::Knusperli | crate::decode::DeblockMode::Auto
-        )
+        // Direct writes bypass the reader's RGB/gray boundary filter and neural restoration.
+        && cfg.deblock_mode == crate::decode::DeblockMode::Off
+        && !cfg.has_artifact_removal()
         && cfg.output_target == crate::decode::OutputTarget::Srgb8
         // Progressive/arithmetic need coefficient storage — the direct path
         // uses streaming decode which only handles baseline sequential.
@@ -851,39 +945,25 @@ fn push_decoder_native<'a>(
         begun = true;
     }
 
-    let cfg = if u16_uses_native_codes(&descriptor, header.precision) {
+    let cfg = if descriptor.layout().sample() == SampleType::F32 {
+        cfg.output_target(crate::decode::OutputTarget::LinearF32)
+    } else if u16_uses_native_codes(&descriptor, header.precision) {
         cfg.output_target(crate::decode::OutputTarget::Native16)
     } else {
         cfg
     };
 
-    // Create the streaming scanline reader
-    let mut reader = if needs_plane_reads(&descriptor) {
-        cfg.for_plane_reads().scanline_reader(data_ref)?
-    } else {
-        cfg.scanline_reader(data_ref)?
-    };
+    let mut reader = cfg
+        .for_adapter(descriptor.layout(), header.precision)
+        .scanline_reader_cow_checked(alloc::borrow::Cow::Borrowed(data_ref), stop)?;
+    stop.check().map_err(Error::from)?;
 
     let width = reader.width() as usize;
     let height = reader.height() as usize;
-    let mut descriptor = descriptor;
     let mcu_height = reader.luma_rows_per_mcu();
 
     let ch_type = descriptor.layout().sample();
     let ch_layout = descriptor.layout().order();
-
-    // read_rows_rgba_f32 always outputs 4 channels, so if caller requested
-    // RGBF32 we must upgrade to RGBAF32 to match the actual output layout.
-    if ch_type == SampleType::F32 && ch_layout == ChannelOrder::Rgb {
-        descriptor = ZenPixelFormat::new(
-            zenpixels::SampleLayout::RGBAF32,
-            descriptor
-                .color()
-                .clone()
-                .with_alpha(zenpixels::AlphaMode::Straight),
-        )
-        .map_err(|error| Error::decode_error(alloc::format!("{error}")))?;
-    }
 
     let row_bytes = width * descriptor.layout().bytes_per_pixel();
     if !begun {
@@ -973,13 +1053,11 @@ fn push_decoder_native<'a>(
                 reader.read_rows_gray_linear_f32(f_out)?
             }
             (SampleType::F32, ChannelOrder::Rgb | ChannelOrder::Rgba) => {
-                // read_rows_rgba_f32 always writes 4 f32 channels; descriptor
-                // was already upgraded to RGBAF32 above.
                 let float_slice: &mut [f32] = bytemuck::cast_slice_mut(dst_bytes);
                 let float_stride = dst_stride / 4;
                 let f_out =
                     ImgRefMut::new_stride(float_slice, row_bytes / 4, batch_max, float_stride);
-                reader.read_rows_rgba_f32(f_out)?
+                reader.read_rgb_float(f_out, ch_layout == ChannelOrder::Rgba)?
             }
             (SampleType::U16, ChannelOrder::Gray | ChannelOrder::Rgb | ChannelOrder::Rgba) => {
                 read_canonical_u16_rows(
@@ -1142,28 +1220,43 @@ fn push_decoder_direct<'a>(
     Ok(OutputInfo::full_decode(w, h, descriptor))
 }
 
-/// Fallback push_decoder path for raw CMYK output (4-component JPEGs).
+/// Keep f32 reconstruction on component planes when deblocking or when
+/// the scanline reader would buffer full-frame u8 pixels (XYB, 4-component
+/// CMYK/YCCK, or unusual sampling). With filtering off, retain the existing
+/// strip, deep, and lossless paths.
+fn f32_needs_full_decode(
+    header: &crate::decode::JpegInfo,
+    deblock_mode: crate::decode::DeblockMode,
+    has_artifact_removal: bool,
+) -> bool {
+    if deblock_mode != crate::decode::DeblockMode::Off || has_artifact_removal {
+        return true;
+    }
+    header.precision == 8
+        && header.mode != crate::types::JpegMode::Lossless
+        && !header.strip_capable
+}
+
+/// Fallback push_decoder path delegating to full `Decode::decode()`.
 ///
-/// The streaming `ScanlineReader` does not support raw-CMYK output — only
-/// pre-converted RGB/BGRA/grayscale. So we run a buffered decode (which
-/// honors `CmykHandling::Passthrough`) and then forward the whole frame to
-/// the sink as a single strip. This gives up the streaming memory advantage
-/// but is the only way to emit raw CMYK today.
+/// Used when `ScanlineReader` cannot produce the exact same output as
+/// one-shot `Decode::decode()`:
+/// - raw CMYK passthrough (4-component JPEGs with `CmykHandling::Passthrough`)
+/// - F32 requests identified by `f32_needs_full_decode`
 fn push_decoder_via_full_decode<'a>(
     job: JpegDecodeJob,
     data: Cow<'a, [u8]>,
+    preferred: &[ZenPixelFormat],
     sink: &mut dyn zencodec::decode::DecodeRowSink,
     applied: zencodec::Orientation,
 ) -> Result<OutputInfo, At<CodecError>> {
     use zencodec::decode::{Decode as _, DecodeJob as _};
 
     let wrap = |e: zencodec::decode::SinkError| Error::io_error(e.to_string());
+    let crop_hint = job.crop_hint;
+    let stop = job.stop.clone();
 
-    // Build a decoder from the same config and hand it the data. This path
-    // runs the full CMYK-aware decode (Decode::decode below overrides
-    // output_format to PixelFormat::Cmyk when cmyk_handling is Passthrough
-    // and the JPEG is 4-component). Both calls already return the envelope.
-    let decoder = job.decoder(data, &[])?;
+    let decoder = job.decoder(data, preferred)?;
     let output = decoder.decode()?;
     let pixels = output.pixels();
     let descriptor = pixels.format().clone();
@@ -1175,6 +1268,10 @@ fn push_decoder_via_full_decode<'a>(
     let cap = sink.max_buffer_rows().get();
     let mut y = 0;
     while y < h {
+        if let Some(ref stop) = stop {
+            use enough::Stop;
+            stop.check().map_err(Error::from)?;
+        }
         let rows = cap.min(h - y);
         let mut dst = sink
             .provide_next_buffer(zencodec::decode::RowStrip::new(y, w, rows), &descriptor)
@@ -1186,7 +1283,11 @@ fn push_decoder_via_full_decode<'a>(
     }
     sink.finish().map_err(wrap)?;
 
-    Ok(OutputInfo::full_decode(w, h, descriptor).with_orientation_applied(applied))
+    let mut out = OutputInfo::full_decode(w, h, descriptor).with_orientation_applied(applied);
+    if let Some((x, y, cw, ch)) = crop_hint {
+        out = out.with_crop_applied([x, y, cw, ch]);
+    }
+    Ok(out)
 }
 
 /// Whether the given orientation hint means we should auto-orient during decode.
@@ -1250,7 +1351,9 @@ pub(super) fn build_decode_config(
     orientation: zencodec::OrientationHint,
     policy: Option<&zencodec::decode::DecodePolicy>,
 ) -> crate::decode::DecodeConfig {
-    let mut cfg = inner.clone().preserve(metadata_preserve(policy));
+    // Each job negotiates its own destination, even when the wrapped
+    // decoder was previously configured for an exact format.
+    let mut cfg = inner.for_rgb8().preserve(metadata_preserve(policy));
     // Per-site allocation-fallibility preference travels with the rest of the
     // resource governance: big untrusted output/coefficient buffers stay
     // fallible by default, small bounded MCU scratch stays infallible, and an
@@ -1295,7 +1398,11 @@ pub(super) fn build_decode_config(
 }
 
 /// A decode exit for a preference, if this frame shape has one.
-fn supported_exit(desc: &ZenPixelFormat, is_gray: bool) -> Option<ZenPixelFormat> {
+fn supported_exit(
+    desc: &ZenPixelFormat,
+    is_gray: bool,
+    allow_f32_rgb: bool,
+) -> Option<ZenPixelFormat> {
     Some(
         match (is_gray, desc.layout().sample(), desc.layout().order()) {
             (true, SampleType::U8, ChannelOrder::Gray) => ZenPixelFormat::GRAY8_SRGB,
@@ -1308,28 +1415,66 @@ fn supported_exit(desc: &ZenPixelFormat, is_gray: bool) -> Option<ZenPixelFormat
             (false, SampleType::U8, ChannelOrder::Bgra) => ZenPixelFormat::BGRA8_SRGB,
             (false, SampleType::U16, ChannelOrder::Rgb) => ZenPixelFormat::RGB16_SRGB,
             (false, SampleType::U16, ChannelOrder::Rgba) => ZenPixelFormat::RGBA16_SRGB,
-            (false, SampleType::F32, ChannelOrder::Rgb) => ZenPixelFormat::RGBF32_LINEAR,
-            (false, SampleType::F32, ChannelOrder::Rgba) => ZenPixelFormat::RGBAF32_LINEAR,
+            (false, SampleType::F32, ChannelOrder::Rgb) if allow_f32_rgb => {
+                ZenPixelFormat::RGBF32_LINEAR
+            }
+            (false, SampleType::F32, ChannelOrder::Rgba) if allow_f32_rgb => {
+                ZenPixelFormat::RGBAF32_LINEAR
+            }
             _ => return None,
         },
     )
 }
 
+/// Whether this frame emits raw inverted CMYK inks rather than RGB/gray.
+pub(super) fn is_raw_cmyk(cmyk_handling: CmykHandling, num_components: u8) -> bool {
+    matches!(cmyk_handling, CmykHandling::Passthrough) && num_components == 4
+}
+
 /// Select the appropriate pixel descriptor for decode output.
 ///
-/// The first supported preference wins. A frame above eight bits first looks for
-/// a preference that holds its samples, so a list offering U16 or F32 anywhere
-/// doesn't narrow; a list offering only U8 asked for U8. Without a supported
-/// preference the frame's own depth decides, so it leaves as canonical U16.
+/// For 4-component frames under [`CmykHandling::Passthrough`], raw inverted
+/// CMYK is always preserved regardless of RGB preferences: 8-bit frames emit
+/// `CMYK8_INVERTED`, while frames above 8 bits emit normalized F32 inverted
+/// CMYK unless the caller explicitly narrows to `CMYK8_INVERTED` without
+/// offering F32 CMYK.
+///
+/// Otherwise, the first supported preference wins (skipping float RGB(A) on
+/// 8-bit non-lossless 4-component frames where float CMYK→RGB is unsupported).
+/// A frame above eight bits first looks for a preference that holds its
+/// samples, so a list offering U16 or F32 anywhere doesn't narrow; a list
+/// offering only U8 asked for U8. Without a supported preference the frame's
+/// own depth decides (`RGB8` / `GRAY8` for 8-bit, `RGB16` / `GRAY16` above 8
+/// bits).
 pub(super) fn select_decode_descriptor(
     preferred: &[ZenPixelFormat],
     num_components: u8,
     precision: u8,
+    mode: crate::types::JpegMode,
+    cmyk_handling: CmykHandling,
 ) -> ZenPixelFormat {
+    if is_raw_cmyk(cmyk_handling, num_components) {
+        let cmyk_f32 = zenpixels::SampleLayout::new(SampleType::F32, ChannelOrder::CmykInverted);
+        let wants_cmyk8 = preferred
+            .iter()
+            .any(|d| d.layout() == zenpixels::SampleLayout::CMYK8_INVERTED);
+        let offers_cmyk_f32 = preferred.iter().any(|d| d.layout() == cmyk_f32);
+        let layout = if precision > 8 && !(wants_cmyk8 && !offers_cmyk_f32) {
+            cmyk_f32
+        } else {
+            zenpixels::SampleLayout::CMYK8_INVERTED
+        };
+        return zencodec::helpers::codec_spec(layout);
+    }
+
     let is_gray = num_components == 1;
+    // 8-bit DCT 4-component frames lack float CMYK→RGB rendering; deep and
+    // lossless frames convert via native integer rows and keep F32 RGB(A).
+    let allow_f32_rgb =
+        !(num_components == 4 && precision == 8 && mode != crate::types::JpegMode::Lossless);
     let mut exits = preferred
         .iter()
-        .filter_map(|desc| supported_exit(desc, is_gray));
+        .filter_map(|desc| supported_exit(desc, is_gray, allow_f32_rgb));
     if precision > 8
         && let Some(deep) = exits
             .clone()
@@ -1588,13 +1733,27 @@ impl<'a> JpegDecoder<'a> {
             // Previously three separate read_info() calls.
             let header = read_job_info(&cfg, &data, self.policy.as_ref())?;
 
-            // Choose precision from the first supported preference, just like
-            // layout selection. A later float alternative must not override U8.
-            let selected =
-                select_decode_descriptor(preferred, header.num_components, header.precision);
-            let wants_f32 = selected.layout().sample() == SampleType::F32;
-            if wants_f32 {
+            // Passthrough CMYK handling and preference selection.
+            let is_raw_cmyk = is_raw_cmyk(self.config.cmyk_handling, header.num_components);
+            let selected = select_decode_descriptor(
+                preferred,
+                header.num_components,
+                header.precision,
+                header.mode,
+                self.config.cmyk_handling,
+            );
+            let raw_cmyk_f32 = is_raw_cmyk && selected.layout().sample() == SampleType::F32;
+            let wants_f32 = !is_raw_cmyk && selected.layout().sample() == SampleType::F32;
+            if is_raw_cmyk {
+                cfg = cfg.output_format(PixelFormat::Cmyk);
+                if raw_cmyk_f32 {
+                    cfg = cfg.output_target(OutputTarget::SrgbF32);
+                }
+            } else if wants_f32 {
                 cfg = cfg.output_target(OutputTarget::LinearF32);
+                if selected.layout().order() == ChannelOrder::Gray {
+                    cfg = cfg.output_format(PixelFormat::Gray);
+                }
             }
 
             // Dimension and pixel limits (including explicit `max_pixels: Some(0)`).
@@ -1605,27 +1764,6 @@ impl<'a> JpegDecoder<'a> {
                 .map_err(Error::from)?;
 
             check_progressive_policy(&header, self.policy.as_ref())?;
-
-            // Passthrough CMYK handling
-            let is_raw_cmyk = if matches!(self.config.cmyk_handling, CmykHandling::Passthrough)
-                && header.num_components == 4
-            {
-                cfg = cfg.output_format(PixelFormat::Cmyk);
-                true
-            } else {
-                false
-            };
-            // CMYK has no U16 descriptor. A deeper frame leaves as normalized F32,
-            // which holds every code, unless the caller explicitly requested inverted CMYK8.
-            let raw_cmyk_f32 = is_raw_cmyk
-                && header.precision > 8
-                && !wants_f32
-                && !preferred
-                    .iter()
-                    .any(|d| d.layout() == zenpixels::SampleLayout::CMYK8_INVERTED);
-            if raw_cmyk_f32 {
-                cfg = cfg.output_target(OutputTarget::SrgbF32);
-            }
 
             let wants_u16 = !is_raw_cmyk && selected.layout().sample() == SampleType::U16;
             if wants_u16 {
@@ -1642,11 +1780,7 @@ impl<'a> JpegDecoder<'a> {
             // Hint the internal decoder to produce BGRA/RGBA/etc. directly in
             // the streaming path, eliminating the post-decode full-buffer swizzle.
             if !wants_f32 && !is_raw_cmyk {
-                let descriptor = decode_descriptor(
-                    preferred,
-                    &header,
-                    self.config.inner.correct_color.as_ref(),
-                )?;
+                let descriptor = decode_descriptor(preferred, &header, self.config.cmyk_handling)?;
                 if let Some(pf) = direct_path_pixel_format(&descriptor, header.num_components) {
                     cfg = cfg.output_format(pf);
                 }
@@ -1670,6 +1804,10 @@ impl<'a> JpegDecoder<'a> {
             }
 
             let jpeg_extras = result.take_extras();
+            #[cfg(feature = "fast-restoration")]
+            let restoration_summary = result.restoration().copied();
+            #[cfg(feature = "smart-restoration")]
+            let analysis_offers = result.take_analysis_offers();
 
             // Stored ICC and current pixel interpretation are separate when a
             // JPEG transform has already changed the samples.
@@ -1684,8 +1822,7 @@ impl<'a> JpegDecoder<'a> {
                 super::info::decoded_pixel_spec(
                     base,
                     &info.source_color,
-                    header.is_xyb,
-                    self.config.inner.correct_color.as_ref(),
+                    header.is_xyb || header.is_qybr(),
                 )
             };
             let what = "JPEG output pixel buffer";
@@ -1716,7 +1853,7 @@ impl<'a> JpegDecoder<'a> {
                     zenpixels::SampleLayout::RGBAF32
                 };
                 PixelBuf::from_samples(samples, w, h, describe(layout)?).map_err(buffer_error)?
-            } else if raw_cmyk_f32 || is_raw_cmyk {
+            } else if is_raw_cmyk {
                 let sample = if raw_cmyk_f32 {
                     SampleType::F32
                 } else {
@@ -1810,6 +1947,14 @@ impl<'a> JpegDecoder<'a> {
             if let Some(extras) = jpeg_extras {
                 output = output.with_extras(extras);
             }
+            #[cfg(feature = "fast-restoration")]
+            if let Some(summary) = restoration_summary {
+                output = output.with_extras(summary);
+            }
+            #[cfg(feature = "smart-restoration")]
+            if !analysis_offers.is_empty() {
+                output = output.with_extras(analysis_offers);
+            }
             #[cfg(feature = "metadata")]
             if let Ok(probe) = crate::detect::probe(&data) {
                 output = output.with_source_encoding_details(probe);
@@ -1880,10 +2025,8 @@ impl JpegDecoder<'_> {
         // of one canonical reconstruction (byte-identical to `Preserve` plus
         // an external bake, the same construction as #149).
         let base_transform = cfg.compute_effective_transform_from_data(&self.data);
-        // Gain-map parameters describe the stored base color. Perform requested
-        // output gamut conversion only after applying the gain map.
+        // Gain-map parameters describe the stored base color.
         cfg = cfg.auto_orient(false);
-        cfg.correct_color = None;
         cfg.decode_transform = None;
         // apply_gainmap consumes RGBA8 SDR input.
         cfg = cfg.output_format(crate::types::PixelFormat::Rgba);
@@ -1951,24 +2094,10 @@ impl JpegDecoder<'_> {
             .preferred
             .iter()
             .any(|d| d.layout().sample() == zenpixels::SampleType::F16);
-        let target_primaries = self.config.inner.correct_color.map(|target| {
-            use crate::color::icc::TargetColorSpace;
-            match target {
-                TargetColorSpace::Srgb => zenpixels::Primaries::Bt709,
-                TargetColorSpace::DisplayP3 => zenpixels::Primaries::DisplayP3,
-                TargetColorSpace::Rec2020 => zenpixels::Primaries::Bt2020,
-            }
-        });
-        let output_primaries = target_primaries.unwrap_or(primaries);
-        let destination_format = if wants_f16 || output_primaries != primaries {
-            let base_fmt = if wants_f16 {
-                zenpixels::PixelFormat::RGBAF16_LINEAR
-            } else {
-                zenpixels::PixelFormat::RGBAF32_LINEAR
-            };
+        let destination_format = if wants_f16 {
             Some(
-                base_fmt
-                    .with_primaries(output_primaries)
+                zenpixels::PixelFormat::RGBAF16_LINEAR
+                    .with_primaries(primaries)
                     .map_err(|error| Error::icc_error(alloc::format!("{error}")))?
                     .with_diffuse_white(zenpixels::DiffuseWhite::BT2408),
             )

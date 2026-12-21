@@ -26,12 +26,12 @@
 #![cfg(feature = "__expert")]
 
 use super::encoder_config::EncoderConfig;
-#[cfg(feature = "boundary-rd")]
+#[cfg(feature = "__boundary-rd")]
 use super::encoder_config::{BoundaryRd, BoundaryRdConfig};
 use super::encoder_types::{
     ChromaSubsampling, DownsamplingMethod, HuffmanStrategy, OptimizationPreset,
-    ProgressiveScanMode, Quality, QuantTableConfig, QuantTableSource, ScanStrategy, TinyFileMode,
-    XybSubsampling,
+    ProgressiveScanMode, QYbrSubsampling, Quality, QuantTableConfig, QuantTableSource,
+    ScanStrategy, TinyFileMode, XybSubsampling,
 };
 use super::trellis::TrellisConfig;
 
@@ -58,6 +58,12 @@ pub enum ColorPath {
     Xyb {
         /// B-channel subsampling.
         b_subsampling: XybSubsampling,
+    },
+    /// QYbr constant-luminance opponent color space with the supplied
+    /// By-channel subsampling.
+    QYbr {
+        /// By-channel subsampling.
+        by_subsampling: QYbrSubsampling,
     },
     /// Single-channel grayscale.
     Grayscale,
@@ -135,7 +141,7 @@ pub struct InternalParams {
     pub quant_table_config: Option<QuantTableConfig>,
 
     /// Convenience axis: maps `Jpegli` → keep current jpegli config,
-    /// `MozjpegDefault` → `MozjpegRobidoux`. Applied **after**
+    /// `MozjpegDefault` → `MozjpegRobidoux`. Applied before
     /// [`Self::quant_table_config`], so the latter wins when both are
     /// set.
     pub quant_source: Option<QuantTableSource>,
@@ -148,7 +154,7 @@ pub struct InternalParams {
     pub optimization: Option<OptimizationPreset>,
 
     /// Convenience: `true` → [`HuffmanStrategy::Optimize`], `false` →
-    /// fixed Annex K tables. Applied before [`Self::huffman`] so the
+    /// fixed tables. Applied before [`Self::huffman`] so the
     /// latter wins when both are set.
     pub optimize_huffman: Option<bool>,
 
@@ -160,9 +166,9 @@ pub struct InternalParams {
     pub allow_16bit_quant_tables: Option<bool>,
 
     /// Boundary-continuity refinement (`#91` / PR `#102`). Requires
-    /// the `boundary-rd` cargo feature; without it this field has no
+    /// the `__boundary-rd` cargo feature; without it this field has no
     /// effect.
-    #[cfg(feature = "boundary-rd")]
+    #[cfg(feature = "__boundary-rd")]
     pub boundary_rd: Option<BoundaryRdConfig>,
 
     /// Trellis quantization configuration. Set
@@ -236,7 +242,7 @@ impl EncoderConfig {
     /// 7. `allow_16bit_quant_tables`
     /// 8. `auto_optimize`
     /// 9. `trellis`
-    /// 10. `boundary_rd` (boundary-rd feature)
+    /// 10. `boundary_rd` (__boundary-rd feature)
     /// 11. `chroma_distance_scale`, `chroma_quality`
     /// 12. `deringing`, `aq_enabled`, `pre_blur`, `tiny_file_mode`,
     ///     `restart_mcu_rows`, `force_restart_markers`,
@@ -259,30 +265,50 @@ impl EncoderConfig {
                         subsampling: b_subsampling,
                     })
                 }
+                ColorPath::QYbr { by_subsampling } => {
+                    self.color_mode(super::encoder_types::ColorMode::QYbr {
+                        subsampling: by_subsampling,
+                    })
+                }
                 ColorPath::Grayscale => self.color_mode(super::encoder_types::ColorMode::Grayscale),
                 ColorPath::Rgb => self.color_mode(super::encoder_types::ColorMode::Rgb),
             };
         }
-        if let Some(qs) = params.quant_source {
-            self = self.quant_source(qs);
-        }
-        if let Some(qtc) = params.quant_table_config {
-            self = self.quant_table_config(qtc);
-        }
-        if let Some(strategy) = params.scan_strategy {
-            self = self.scan_strategy(strategy);
-        }
-        if let Some(enable) = params.optimize_scans {
-            self = self.optimize_scans(enable);
+        // Resolve the optional picker axes before applying each setting once.
+        if let Some(tables) = params.quant_table_config {
+            self = self.quant_table_config(tables);
+        } else if let Some(source) = params.quant_source {
+            match source {
+                QuantTableSource::MozjpegDefault => {
+                    self = self.quant_table_config(QuantTableConfig::MozjpegRobidoux {
+                        chroma_quality: None,
+                    });
+                }
+                QuantTableSource::Jpegli => {
+                    if matches!(
+                        self.quant_table_config,
+                        QuantTableConfig::MozjpegRobidoux { .. } | QuantTableConfig::Custom(_)
+                    ) {
+                        self = self.quant_table_config(QuantTableConfig::default());
+                    }
+                }
+            }
         }
         if let Some(mode) = params.progressive {
             self = self.progressive(mode);
-        }
-        if let Some(opt) = params.optimize_huffman {
-            self = self.optimize_huffman(opt);
+        } else if params.optimize_scans == Some(true) {
+            self = self.progressive(ProgressiveScanMode::ProgressiveSearch);
+        } else if let Some(strategy) = params.scan_strategy {
+            self = self.progressive(match strategy {
+                ScanStrategy::Default => ProgressiveScanMode::Progressive,
+                ScanStrategy::Search => ProgressiveScanMode::ProgressiveSearch,
+                ScanStrategy::Mozjpeg => ProgressiveScanMode::ProgressiveMozjpeg,
+            });
         }
         if let Some(strategy) = params.huffman {
             self = self.huffman(strategy);
+        } else if let Some(opt) = params.optimize_huffman {
+            self = self.huffman(opt);
         }
         if let Some(b) = params.allow_16bit_quant_tables {
             self = self.allow_16bit_quant_tables(b);
@@ -293,7 +319,7 @@ impl EncoderConfig {
         if let Some(t) = params.trellis {
             self = self.trellis(t);
         }
-        #[cfg(feature = "boundary-rd")]
+        #[cfg(feature = "__boundary-rd")]
         if let Some(brd) = params.boundary_rd {
             self = self.boundary_rd(BoundaryRd::On(brd));
         }
@@ -543,6 +569,93 @@ mod tests {
     }
 
     #[test]
+    fn picker_scan_axes_preserve_scripts_and_explicit_overrides() {
+        use crate::encoder::PixelLayout;
+        let pixels = (0..32 * 32 * 3).map(|i| (i * 17) as u8).collect::<Vec<_>>();
+        let encode = |cfg: EncoderConfig| {
+            cfg.encode_bytes(&pixels, 32, 32, PixelLayout::Rgb8Srgb)
+                .unwrap()
+        };
+        for (strategy, mode) in [
+            (ScanStrategy::Default, ProgressiveScanMode::Progressive),
+            (ScanStrategy::Search, ProgressiveScanMode::ProgressiveSearch),
+            (
+                ScanStrategy::Mozjpeg,
+                ProgressiveScanMode::ProgressiveMozjpeg,
+            ),
+        ] {
+            let cfg = baseline().with_internal_params(InternalParams {
+                scan_strategy: Some(strategy),
+                optimize_scans: Some(false),
+                ..Default::default()
+            });
+            assert_eq!(cfg.get_scan_mode(), mode);
+            assert_eq!(encode(cfg), encode(baseline().progressive(mode)));
+        }
+        let cfg = baseline()
+            .progressive(false)
+            .with_internal_params(InternalParams {
+                optimize_scans: Some(false),
+                ..Default::default()
+            });
+        assert!(!cfg.is_progressive());
+        let cfg = baseline().with_internal_params(InternalParams {
+            scan_strategy: Some(ScanStrategy::Mozjpeg),
+            optimize_scans: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(cfg.get_scan_mode(), ProgressiveScanMode::ProgressiveSearch);
+        let cfg = baseline().with_internal_params(InternalParams {
+            progressive: Some(ProgressiveScanMode::Baseline),
+            optimize_scans: Some(true),
+            optimize_huffman: Some(true),
+            huffman: Some(HuffmanStrategy::FixedAnnexK),
+            ..Default::default()
+        });
+        assert_eq!(
+            encode(cfg),
+            encode(
+                baseline()
+                    .progressive(false)
+                    .huffman(HuffmanStrategy::FixedAnnexK)
+            )
+        );
+    }
+
+    #[test]
+    fn picker_quant_source_retains_layout_until_overridden() {
+        let shared = QuantTableConfig::JpegliSharedChroma {
+            chroma_distance_scales: [0.8, 1.2],
+        };
+        let jpegli = || InternalParams {
+            quant_source: Some(QuantTableSource::Jpegli),
+            ..Default::default()
+        };
+        let cfg = baseline()
+            .quant_table_config(shared.clone())
+            .with_internal_params(jpegli());
+        assert_eq!(cfg.get_quant_table_config(), &shared);
+        let moz = || InternalParams {
+            quant_source: Some(QuantTableSource::MozjpegDefault),
+            ..Default::default()
+        };
+        let cfg = cfg.with_internal_params(moz());
+        assert_eq!(
+            cfg.get_quant_table_config(),
+            &QuantTableConfig::MozjpegRobidoux {
+                chroma_quality: None
+            }
+        );
+        let cfg = cfg.with_internal_params(jpegli());
+        assert_eq!(cfg.get_quant_table_config(), &QuantTableConfig::default());
+        let cfg = cfg.with_internal_params(InternalParams {
+            quant_table_config: Some(shared.clone()),
+            ..moz()
+        });
+        assert_eq!(cfg.get_quant_table_config(), &shared);
+    }
+
+    #[test]
     fn quant_table_config_applies() {
         let cfg = baseline().with_internal_params(InternalParams {
             quant_table_config: Some(QuantTableConfig::JpegliSharedChroma {
@@ -653,5 +766,19 @@ mod tests {
         assert!((cfg.pre_blur - 0.3).abs() < 1e-6);
         assert_eq!(cfg.restart_mcu_rows, 2);
         assert!(cfg.force_restart_markers);
+
+        let qybr_params = InternalParams {
+            color_path: Some(ColorPath::QYbr {
+                by_subsampling: QYbrSubsampling::ByQuarter,
+            }),
+            ..Default::default()
+        };
+        let qcfg = baseline().with_internal_params(qybr_params);
+        assert!(matches!(
+            qcfg.get_color_mode(),
+            ColorMode::QYbr {
+                subsampling: QYbrSubsampling::ByQuarter
+            }
+        ));
     }
 }
