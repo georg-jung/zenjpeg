@@ -6,7 +6,7 @@
 //! - Encoder integration (`TrellisContext`) — applies
 //!   [`AqCoupling`](super::compat::AqCoupling) per block when active
 
-use super::ac::{AcLambda, AcRateLut, trellis_quantize_block_zigzag};
+use super::ac::{AcLambda, AcRateLut, trellis_quantize_dct_zigzag};
 use super::compat::TrellisConfig;
 use super::{RateTable, trellis_quantize_block};
 use crate::encode::dct::forward_dct_8x8;
@@ -69,6 +69,7 @@ pub(crate) fn trellis_scale(coeff: f32) -> i32 {
 /// To make trellis produce the same quantized values as jpegli:
 /// - We multiply DCT by 64: trellis sees round((64*DCT) / (8*quantval)) = round(DCT*8 / quantval)
 /// - This compensates for both the 1/64 DCT scaling and the trellis's 8× divisor
+#[inline(always)]
 pub fn dct_f32_to_i32(coeffs: &[f32; DCT_BLOCK_SIZE]) -> [i32; DCT_BLOCK_SIZE] {
     let mut result = [0i32; DCT_BLOCK_SIZE];
 
@@ -220,8 +221,8 @@ impl TrellisContext {
             self.lambda
         };
         let mut zigzag = [0i16; DCT_BLOCK_SIZE];
-        trellis_quantize_block_zigzag(
-            &dct_f32_to_i32(dct_coeffs),
+        trellis_quantize_dct_zigzag(
+            dct_coeffs,
             &mut zigzag,
             quant,
             lut,

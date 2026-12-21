@@ -475,7 +475,7 @@ fn quantize_chroma_blocks(
                     let global_aq_idx = y_by * y_blocks_w + y_bx.min(y_blocks_w.saturating_sub(1));
                     let aq_strength = all_aq_strengths.get(global_aq_idx).copied().unwrap_or(0.08);
                     *dst = ctx.quantize_block_zigzag(
-                        &dct.to_array(),
+                        bytemuck::cast_ref(&dct.rows),
                         quant_values,
                         aq_strength,
                         is_luma,
@@ -507,7 +507,7 @@ fn quantize_chroma_blocks(
         };
         let zigzag = if use_trellis {
             trellis_ctx.unwrap().quantize_block_zigzag(
-                &dct.to_array(),
+                bytemuck::cast_ref(&dct.rows),
                 quant_values,
                 aq_strength,
                 is_luma,
@@ -2231,7 +2231,7 @@ impl StripProcessor {
                                 let i = base_i + offset;
                                 let aq_strength = aq_strengths.get(i).copied().unwrap_or(0.08);
                                 *dst = ctx.quantize_block_zigzag(
-                                    &pending_y[i].to_array(),
+                                    bytemuck::cast_ref(&pending_y[i].rows),
                                     qvals,
                                     aq_strength,
                                     y_is_luma,
@@ -2257,7 +2257,7 @@ impl StripProcessor {
                     let zigzag = if use_trellis {
                         // Trellis path: quantize with R-D into zigzag order
                         self.trellis_ctx.as_ref().unwrap().quantize_block_zigzag(
-                            &dct.to_array(),
+                            bytemuck::cast_ref(&dct.rows),
                             &quant.y_quant.values,
                             aq_strength,
                             y_is_luma,

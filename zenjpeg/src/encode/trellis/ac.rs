@@ -15,6 +15,7 @@ use crate::foundation::consts::{DCT_BLOCK_SIZE, JPEG_NATURAL_ORDER};
 use archmage::prelude::*;
 use magetypes::simd::generic::f32x4 as GenericF32x4;
 
+use super::hybrid::dct_f32_to_i32;
 use super::rate::RateTable;
 
 /// Number of bits needed to represent the absolute value of a coefficient.
@@ -193,6 +194,42 @@ pub(crate) fn trellis_quantize_block_zigzag(
     ));
 }
 
+/// [`trellis_quantize_block_zigzag`] for DCT coefficients at the encoder's
+/// scale (see [`trellis_scale`]).
+pub(crate) fn trellis_quantize_dct_zigzag(
+    dct: &[f32; DCT_BLOCK_SIZE],
+    zigzag: &mut [i16; DCT_BLOCK_SIZE],
+    qtable: &[u16; DCT_BLOCK_SIZE],
+    lut: &AcRateLut,
+    lambda: &AcLambda,
+    speed_mode: TrellisSpeedMode,
+    max_dc_val: i32,
+) {
+    incant!(quantize_dct_impl(
+        dct, zigzag, qtable, lut, lambda, speed_mode, max_dc_val
+    ));
+}
+
+#[magetypes(v3, neon, wasm128, scalar)]
+#[allow(clippy::too_many_arguments)]
+fn quantize_dct_impl(
+    token: Token,
+    dct: &[f32; DCT_BLOCK_SIZE],
+    zigzag: &mut [i16; DCT_BLOCK_SIZE],
+    qtable: &[u16; DCT_BLOCK_SIZE],
+    lut: &AcRateLut,
+    lambda: &AcLambda,
+    speed_mode: TrellisSpeedMode,
+    max_dc_val: i32,
+) {
+    let _ = token; // `incant!` forwards it
+    // Converted here so that the loop uses this tier's vectors.
+    let src = dct_f32_to_i32(dct);
+    incant!(quantize_block_impl(
+        &src, zigzag, qtable, lut, lambda, speed_mode, max_dc_val
+    ));
+}
+
 #[magetypes(v3, neon, wasm128, scalar)]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
@@ -234,14 +271,19 @@ fn quantize_block_impl(
         return;
     }
 
+    let mut squares = [0.0f32; DCT_BLOCK_SIZE];
+    for i in 0..DCT_BLOCK_SIZE {
+        let x = src[i] as f32;
+        squares[i] = x * x;
+    }
+
     // Calculate lambda using mozjpeg's formula (see `AcLambda`), from the
     // block norm of the AC coefficients for adaptive lambda.
     let lambda = match lambda.scale2 {
         Some(scale2) => {
             let mut norm: f32 = 0.0;
-            for &c in &src[1..] {
-                let c = c as f32;
-                norm += c * c;
+            for &sq in &squares[1..] {
+                norm += sq;
             }
             norm /= 63.0;
             lambda.scale1 / (scale2 + norm)
@@ -258,8 +300,7 @@ fn quantize_block_impl(
     for i in 0..DCT_BLOCK_SIZE {
         let q = f32::from(qtable[i]);
         lambda_tbl[i] = 1.0 / (q * q);
-        let x = src[i] as f32;
-        zero_dist[i] = x * x * lambda * lambda_tbl[i];
+        zero_dist[i] = squares[i] * lambda * lambda_tbl[i];
     }
 
     // In zigzag order: the running sum of the distortion of zeroing
@@ -288,6 +329,7 @@ fn quantize_block_impl(
     let mut n_slots = 1usize;
     let mut first_slot = 0usize;
     let lane_offset = f32x4::from_array_t(token, [0.0, 16.0, 32.0, 48.0]);
+    let one = f32x4::splat_t(token, 1.0);
 
     // ===== Speed Optimization: Adaptive Search Limiting =====
     //
@@ -354,7 +396,7 @@ fn quantize_block_impl(
             };
             let idx = [lane(0), lane(1), lane(2), lane(3)];
             // Lane l holds slot a + l; candidate k is index (a + l) * 16 + k.
-            let ak_base = lane_offset + f32x4::splat_t(token, (a * 16) as f32);
+            let mut ak = lane_offset + f32x4::splat_t(token, (a * 16) as f32);
             for k in 0..num_candidates {
                 let row = &lut.rev[k];
                 // Plain indexing: LLVM may leave `array::map` uninlined.
@@ -364,7 +406,8 @@ fn quantize_block_impl(
                     ((rate + f32x4::splat_t(token, candidates[k].1)) + zero_run_dist) + prev_cost;
                 let better = cost.simd_lt(best);
                 best = f32x4::blend(better, cost, best);
-                best_ak = f32x4::blend(better, ak_base + f32x4::splat_t(token, k as f32), best_ak);
+                best_ak = f32x4::blend(better, ak, best_ak);
+                ak += one;
             }
             a += 4;
         }
