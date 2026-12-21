@@ -456,9 +456,11 @@ impl StreamingEncoderBuilder {
     ///
     /// Streaming encodes always compute them: the AQ lookahead decides how many
     /// rows are left for the DC trellis at the end, so skipping it would change
-    /// their output.
+    /// their output. So do `__diagnostics` builds, because a capture that is
+    /// installed after construction reports the strengths.
     pub(crate) fn computes_aq(&self) -> bool {
-        let ignored = !self.streams_output()
+        let ignored = !cfg!(feature = "__diagnostics")
+            && !self.streams_output()
             && self
                 .trellis
                 .is_some_and(|t| t.is_enabled() && !t.aq_coupling.is_active())
@@ -748,6 +750,7 @@ mod tests {
     /// trellis with its lambda uncoupled, which is also what the post-strip RDO
     /// falls back to above its raw-DCT cap.
     #[test]
+    #[cfg(not(feature = "__diagnostics"))]
     fn computes_aq_only_when_it_is_read() {
         let coupled = TrellisConfig::default().aq_coupling(AqCoupling {
             scale: -4.0,
