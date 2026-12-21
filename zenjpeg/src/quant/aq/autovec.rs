@@ -55,14 +55,27 @@ const GAMMA_OFFSET: f32 = MATCH_GAMMA_OFFSET / K_INPUT_SCALING;
 // Scalar primitives (inlined, will be autovectorized)
 // ============================================================================
 
+/// `a * b + c`, fused except on wasm32. WebAssembly has no scalar or strict
+/// SIMD fused operation, so `f32::mul_add` is a software `fmaf` call per value
+/// there; like `mul_add_relaxed` elsewhere in the AQ, it rounds twice instead.
+#[inline(always)]
+fn mul_add(a: f32, b: f32, c: f32) -> f32 {
+    if cfg!(target_arch = "wasm32") {
+        a * b + c
+    } else {
+        a.mul_add(b, c)
+    }
+}
+
 /// Ratio of derivatives - non-inverted version.
 /// Compiler will autovectorize this when called in a loop.
 #[inline(always)]
 fn ratio_of_derivatives(val: f32) -> f32 {
-    let v = val.max(0.0);
+    // Compare-select: `f32::max` and `min` need NaN fix-ups on wasm32.
+    let v = if val > 0.0 { val } else { 0.0 };
     let v2 = v * v;
-    let num = v2.mul_add(K_NUM_MUL_RATIO, K_NUM_OFFSET_RATIO);
-    let den = (v * K_DEN_MUL_RATIO).mul_add(v2, K_VOFFSET_RATIO);
+    let num = mul_add(v2, K_NUM_MUL_RATIO, K_NUM_OFFSET_RATIO);
+    let den = mul_add(v * K_DEN_MUL_RATIO, v2, K_VOFFSET_RATIO);
     // den is always positive due to K_VOFFSET_RATIO > 0
     den / num
 }
@@ -70,7 +83,7 @@ fn ratio_of_derivatives(val: f32) -> f32 {
 /// Masking sqrt operation.
 #[inline(always)]
 fn masking_sqrt(v: f32) -> f32 {
-    0.25 * v.mul_add(K_MASKING_MUL_SQRT, K_MASKING_LOG_OFFSET).sqrt()
+    0.25 * mul_add(v, K_MASKING_MUL_SQRT, K_MASKING_LOG_OFFSET).sqrt()
 }
 
 /// Single pixel pre-erosion computation.
@@ -79,8 +92,8 @@ fn pre_erosion_pixel(pixel: f32, left: f32, right: f32, top: f32, bottom: f32) -
     let base = 0.25 * (left + right + top + bottom);
     let ratio = ratio_of_derivatives(pixel + GAMMA_OFFSET);
     let diff = ratio * (pixel - base);
-    let diff_sq = (diff * diff).min(LIMIT);
-    masking_sqrt(diff_sq)
+    let diff_sq = diff * diff;
+    masking_sqrt(if diff_sq < LIMIT { diff_sq } else { LIMIT })
 }
 
 // ============================================================================
@@ -163,17 +176,13 @@ pub fn pre_erosion_row_autovec_iter(
     debug_assert_eq!(row_below.len(), width + 2);
     debug_assert_eq!(output.len(), width);
 
-    // Process all pixels using offset iterators
-    // Padding ensures all neighbors are valid
+    // Equal-length views of the pixels and their neighbors, without bounds
+    // checks in the loop. Padding ensures all neighbors are valid.
+    let (left, pixel, right) = (&row[..width], &row[1..=width], &row[2..width + 2]);
+    let (top, bottom) = (&row_above[1..=width], &row_below[1..=width]);
+    let output = &mut output[..width];
     for x in 0..width {
-        let buf_x = x + 1;
-        let pixel = row[buf_x];
-        let left = row[buf_x - 1];
-        let right = row[buf_x + 1];
-        let top = row_above[buf_x];
-        let bottom = row_below[buf_x];
-
-        output[x] += pre_erosion_pixel(pixel, left, right, top, bottom);
+        output[x] += pre_erosion_pixel(pixel[x], left[x], right[x], top[x], bottom[x]);
     }
 }
 

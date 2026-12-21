@@ -7,6 +7,7 @@ All notable changes to zenjpeg are documented here. Earlier history
 
 ## [Unreleased]
 
+- Sped up wasm32 encodes that use adaptive quantization: the AQ pre-erosion no longer calls a software `fmaf` three times per pixel. ~1.4x faster encodes without trellis in V8 at 24 MP. AQ strengths can differ from before by rounding on wasm32 only.
 - Sped up the tokenization of progressive AC first scans, ~5% faster encodes without trellis, byte-identical output.
 - Sped up the setup of the single-pass AC trellis and the DC trellis. Together with the skipped AQ, default encodes at 24 MP 4:4:4 are ~1.7x faster in V8 (wasm SIMD128) and ~1.4x faster on AVX2, byte-identical output.
 - Buffered encodes with the single-pass AC trellis no longer compute the adaptive quantization field that it ignores (Mozjpeg presets, and Hybrid presets above the RDO raw-DCT cap), unless `AqCoupling` is active. ~10% faster at 24 MP 4:4:4, byte-identical output.
