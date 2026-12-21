@@ -6,12 +6,12 @@
 //! - Encoder integration (`TrellisContext`) — applies
 //!   [`AqCoupling`](super::compat::AqCoupling) per block when active
 
-use super::ac::{AcRateLut, trellis_quantize_block_prepared};
+use super::ac::{AcLambda, AcRateLut, trellis_quantize_block_zigzag};
 use super::compat::TrellisConfig;
 use super::{RateTable, trellis_quantize_block};
 use crate::encode::dct::forward_dct_8x8;
 use crate::encode::natural_to_zigzag_into;
-use crate::foundation::consts::DCT_BLOCK_SIZE;
+use crate::foundation::consts::{DCT_BLOCK_SIZE, JPEG_ZIGZAG_ORDER};
 use crate::quant::aq::AQStrengthMap;
 use crate::quant::{self, QuantTable, ZeroBiasParams};
 
@@ -49,6 +49,17 @@ impl Default for StandardRateTables {
     }
 }
 
+/// A DCT coefficient at the trellis scale: `(coeff * 64.0).round() as i32`.
+///
+/// Adds the largest f32 below 0.5 and truncates, which is the same for every
+/// input. `f32::round` is a library call per coefficient on targets without an
+/// instruction for it (WebAssembly, x86-64 before SSE4.1); this vectorizes.
+#[inline(always)]
+pub(crate) fn trellis_scale(coeff: f32) -> i32 {
+    let v = coeff * 64.0;
+    (v + 0.5f32.next_down().copysign(v)) as i32
+}
+
 /// Convert f32 DCT coefficients to i32 for trellis quantization.
 ///
 /// jpegli and mozjpeg use different quantization formulas:
@@ -62,7 +73,7 @@ pub fn dct_f32_to_i32(coeffs: &[f32; DCT_BLOCK_SIZE]) -> [i32; DCT_BLOCK_SIZE] {
     let mut result = [0i32; DCT_BLOCK_SIZE];
 
     for i in 0..DCT_BLOCK_SIZE {
-        result[i] = (coeffs[i] * 64.0).round() as i32;
+        result[i] = trellis_scale(coeffs[i]);
     }
 
     result
@@ -143,6 +154,8 @@ pub(crate) struct TrellisContext {
     rate_tables: StandardRateTables,
     luma_ac_lut: AcRateLut,
     chroma_ac_lut: AcRateLut,
+    /// Lambda of `config`, for blocks that AQ coupling does not adjust.
+    lambda: AcLambda,
     config: TrellisConfig,
 }
 
@@ -162,11 +175,12 @@ impl TrellisContext {
             luma_ac_lut: AcRateLut::new(&rate_tables.luma_ac),
             chroma_ac_lut: AcRateLut::new(&rate_tables.chroma_ac),
             rate_tables,
+            lambda: AcLambda::new(&config),
             config,
         }
     }
 
-    /// Quantize a block using trellis quantization.
+    /// Quantize a block using trellis quantization, in natural order.
     ///
     /// # Arguments
     /// * `dct_coeffs` - DCT coefficients
@@ -180,12 +194,14 @@ impl TrellisContext {
         aq_strength: f32,
         is_luma: bool,
     ) -> [i16; DCT_BLOCK_SIZE] {
-        self.quantize_block_with_max_dc(dct_coeffs, quant, aq_strength, is_luma, 1023)
+        let zigzag = self.quantize_block_zigzag(dct_coeffs, quant, aq_strength, is_luma, 1023);
+        core::array::from_fn(|i| zigzag[JPEG_ZIGZAG_ORDER[i] as usize])
     }
 
-    /// Quantize a block using trellis quantization with configurable DC clamp
-    /// (`1023` for 8-bit baseline YCbCr/grayscale, `16383` for XYB SOF1).
-    pub(crate) fn quantize_block_with_max_dc(
+    /// Quantize a block using trellis quantization into zigzag order, with
+    /// configurable DC clamp (`1023` for 8-bit baseline YCbCr/grayscale,
+    /// `16383` for XYB SOF1).
+    pub(crate) fn quantize_block_zigzag(
         &self,
         dct_coeffs: &[f32; DCT_BLOCK_SIZE],
         quant: &[u16; DCT_BLOCK_SIZE],
@@ -198,19 +214,22 @@ impl TrellisContext {
         } else {
             &self.chroma_ac_lut
         };
-
-        let trellis_config = self.block_config(aq_strength, !is_luma);
-        let dct_i32 = dct_f32_to_i32(dct_coeffs);
-        let mut quantized = [0i16; DCT_BLOCK_SIZE];
-        trellis_quantize_block_prepared(
-            &dct_i32,
-            &mut quantized,
+        let lambda = if self.config.aq_coupling.is_active() {
+            AcLambda::new(&self.block_config(aq_strength, !is_luma))
+        } else {
+            self.lambda
+        };
+        let mut zigzag = [0i16; DCT_BLOCK_SIZE];
+        trellis_quantize_block_zigzag(
+            &dct_f32_to_i32(dct_coeffs),
+            &mut zigzag,
             quant,
             lut,
-            &trellis_config,
+            &lambda,
+            self.config.speed_mode,
             max_dc_val,
         );
-        quantized
+        zigzag
     }
 
     /// Effective per-block config: lambda adjusted by AQ coupling when active.
