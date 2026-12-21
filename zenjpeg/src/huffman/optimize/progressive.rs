@@ -17,7 +17,7 @@ use super::cluster::cluster_histograms;
 use super::frequency::{FrequencyCounter, HuffmanTableSet, OptimizedTable};
 use super::tokens::{RefToken, ScanTokenInfo, Token};
 
-/// Builds two 64-bit coefficient masks for progressive AC refinement tokenization.
+/// Builds two 64-bit coefficient masks for progressive AC tokenization.
 ///
 /// Returns `(any_nz_mask, was_nz_mask)` where bit k corresponds to coefficient k:
 /// - `any_nz_mask` bit k = 1 iff `abs(coeffs[k]) >> al != 0` (visible at current precision)
@@ -658,7 +658,6 @@ impl ProgressiveTokenBuffer {
         restart_interval: u16,
     ) {
         // Validate spectral selection bounds (1-63 for AC, ss <= se)
-        // This assertion helps the compiler eliminate bounds checks below.
         assert!(
             ss >= 1 && se <= 63 && ss <= se,
             "invalid spectral selection: ss={}, se={}",
@@ -671,9 +670,8 @@ impl ProgressiveTokenBuffer {
         let mut eob_run: u16 = 0;
         let ri = restart_interval as usize;
 
-        // Convert ss/se to usize once, with bounds the compiler can prove
-        let ss_idx = ss as usize;
-        let se_idx = se as usize;
+        // Bits ss..=se.
+        let range_mask = (u64::MAX << ss) & (u64::MAX >> (63 - se));
 
         for (block_idx, block) in blocks.iter().enumerate() {
             // Restart boundary: flush pending EOB run, mark position.
@@ -686,39 +684,31 @@ impl ProgressiveTokenBuffer {
                 self.mark_restart();
             }
 
-            // Extract the coefficient slice once per block.
-            // Since we validated 1 <= ss <= se <= 63, this is guaranteed in-bounds.
-            // The compiler can now eliminate bounds checks in the inner loops.
-            let coeffs = &block[ss_idx..=se_idx];
-
-            // Single forward pass: flush any pending EOB run only when we hit the
-            // first nonzero coefficient; trailing zeros (or an all-zero block) leave
-            // `run > 0` at the end, folding directly into `eob_run`.
-            let mut run = 0u8;
-            for &coef in coeffs {
-                let abs_shifted = coef.unsigned_abs() >> al;
-                if abs_shifted == 0 {
-                    run += 1;
-                } else {
-                    if eob_run > 0 {
-                        self.emit_eob_run(context, eob_run);
-                        eob_run = 0;
-                    }
-                    while run >= 16 {
-                        self.push(Token::new(context, 0xF0, 0, 0));
-                        run -= 16;
-                    }
-                    let shifted_value = if coef < 0 {
-                        -(abs_shifted as i16)
-                    } else {
-                        abs_shifted as i16
-                    };
-                    self.push(Token::ac(context, run, shifted_value));
-                    run = 0;
+            // Visit only the coefficients that are nonzero at this precision;
+            // the zero runs between them follow from their positions. Zeros
+            // after the last one (or a block without any) join the EOB run.
+            let mut remaining = build_refine_masks(block, al, al).0 & range_mask;
+            if remaining != 0 && eob_run > 0 {
+                self.emit_eob_run(context, eob_run);
+                eob_run = 0;
+            }
+            let mut next = ss;
+            while remaining != 0 {
+                let pos = remaining.trailing_zeros() as u8;
+                remaining &= remaining - 1;
+                let mut run = pos - next;
+                next = pos + 1;
+                while run >= 16 {
+                    self.push(Token::new(context, 0xF0, 0, 0));
+                    run -= 16;
                 }
+                let coef = block[pos as usize % 64];
+                let abs_shifted = (coef.unsigned_abs() >> al) as i16;
+                let shifted_value = if coef < 0 { -abs_shifted } else { abs_shifted };
+                self.push(Token::ac(context, run, shifted_value));
             }
 
-            if run > 0 {
+            if next <= se {
                 eob_run += 1;
                 if eob_run == 0x7FFF {
                     self.emit_eob_run(context, eob_run);
