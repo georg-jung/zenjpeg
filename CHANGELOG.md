@@ -7,6 +7,7 @@ All notable changes to zenjpeg are documented here. Earlier history
 
 ## [Unreleased]
 
+- Buffered encodes with the single-pass AC trellis no longer compute the adaptive quantization field that it ignores (Mozjpeg presets, and Hybrid presets above the RDO raw-DCT cap), unless `AqCoupling` is active. ~10% faster at 24 MP 4:4:4, byte-identical output.
 - Sped up wasm32 (SIMD128) encodes that use adaptive quantization: the AQ fuzzy erosion no longer compiles `f32::min/max` to slow NaN fix-up sequences. In Chromium (V8) at 1 MP, ~1.3x faster encodes without trellis and ~1.1x faster default encodes, byte-identical output.
 - `Strictness::Strict` now rejects interleaved scans with more than the 10 blocks per MCU that T.81 allows, as libjpeg-turbo and jpegli do. Other levels still decode them and report the new `DecodeWarning::InterleavedMcuTooLarge`.
 - Fixed incorrect pixels after restart markers in arithmetic-coded JPEGs (#299).

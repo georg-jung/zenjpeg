@@ -294,6 +294,8 @@ impl StreamingEncoder {
         // so StripProcessor can allocate minimal block storage.
         let enable_streaming = builder.streams_output();
 
+        let computes_aq = builder.computes_aq();
+
         // Create strip processor with quant tables provided at construction.
         // In streaming-through mode, only allocate one strip of block storage.
         let mut processor = if enable_streaming {
@@ -308,7 +310,7 @@ impl StreamingEncoder {
                 builder.xyb_subsampling,
                 builder.use_rgb,
                 quant_ctx,
-                builder.aq_enabled,
+                computes_aq,
             )?
         } else {
             StripProcessor::with_color_modes(
@@ -322,7 +324,7 @@ impl StreamingEncoder {
                 builder.xyb_subsampling,
                 builder.use_rgb,
                 quant_ctx,
-                builder.aq_enabled,
+                computes_aq,
             )?
         };
 
@@ -331,7 +333,7 @@ impl StreamingEncoder {
 
         // Configure zenjpeg AQ refinements (distance tapering on 4:2:0 YCbCr,
         // 5-pt cross spatial smoothing on 4:4:4 YCbCr) when `AqMode::Zen` is selected.
-        if builder.aq_enabled
+        if computes_aq
             && builder.aq_mode == super::encoder_types::AqMode::Zen
             && !builder.use_xyb
             && !builder.use_rgb
@@ -357,36 +359,9 @@ impl StreamingEncoder {
         #[cfg(feature = "boundary-rd")]
         processor.set_boundary_rd(builder.boundary_rd_flat);
 
-        // Determine whether post-strip empirical/perceptual trellis RDO can run.
-        // Requires buffered mode, enabled trellis, and retained raw DCT within the
-        // 128 MiB cap; larger images gracefully fall back to single-pass trellis.
-        let active_rdo_mode = if !enable_streaming
-            && builder.trellis_rdo != super::trellis::TrellisRdoMode::Legacy
-            && builder.trellis.is_some_and(|t| t.is_enabled())
-        {
-            let lp = &processor.layout;
-            let is_color = !builder.pixel_format.is_grayscale() && !builder.gray_output;
-            let raw_blocks = lp.total_y_blocks
-                + if is_color {
-                    lp.total_c_blocks
-                        + if lp.use_xyb {
-                            lp.b_blocks_w * lp.b_blocks_h
-                        } else {
-                            lp.total_c_blocks
-                        }
-                } else {
-                    0
-                };
-            let raw_bytes = raw_blocks.saturating_mul(core::mem::size_of::<[i16; 64]>());
-            if raw_bytes <= super::trellis::MAX_RDO_RAW_DCT_BYTES {
-                builder.trellis_rdo
-            } else {
-                super::trellis::TrellisRdoMode::Legacy
-            }
-        } else {
-            super::trellis::TrellisRdoMode::Legacy
-        };
-
+        // Post-strip empirical/perceptual trellis RDO; images above its raw-DCT
+        // cap gracefully fall back to the single-pass trellis.
+        let active_rdo_mode = builder.active_trellis_rdo();
         if active_rdo_mode != super::trellis::TrellisRdoMode::Legacy {
             let skip_initial_quant =
                 active_rdo_mode != super::trellis::TrellisRdoMode::EmpiricalFast;
