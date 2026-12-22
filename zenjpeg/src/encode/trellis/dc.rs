@@ -285,39 +285,16 @@ pub(crate) fn dc_trellis_optimize_row_direct(
         return Ok(last_dc);
     }
 
-    let lambda_dc_weight = 1.0 / (dc_quantval as f32 * dc_quantval as f32);
-    // Constant per-row lambda (norm = 0.0; see doc comment above).
-    let lambda = if lambda_log_scale2 > 0.0 {
-        let scale1 = 2.0_f32.powf(lambda_log_scale1);
-        let scale2 = 2.0_f32.powf(lambda_log_scale2);
-        scale1 / scale2
-    } else {
-        2.0_f32.powf(lambda_log_scale1 - 12.0)
-    };
-
-    // Precompute DC bit-category -> total bit cost (Huffman length + category value bits).
-    let mut rate_by_bits = [0.0f32; 16];
-    for bits in 0..16u8 {
-        let (_, code_size) = dc_table.get_code(bits);
-        let rate = if code_size > 0 {
-            bits as usize + code_size as usize
-        } else {
-            bits as usize * 2 + 1
-        };
-        rate_by_bits[bits as usize] = rate as f32;
-    }
-
     scratch.ensure_len(num_blocks)?;
-    let params = DcRowParams {
-        q: 8 * i32::from(dc_quantval),
-        num_candidates: get_num_dc_trellis_candidates(dc_quantval),
-        lambda_dc: lambda * lambda_dc_weight,
-        rate_by_bits,
+    let params = DcRowParams::new(
+        dc_quantval,
+        dc_table,
         last_dc,
-        max_dc_val,
+        (lambda_log_scale1, lambda_log_scale2),
         delta_dc_weight,
         above_row_data,
-    };
+        max_dc_val,
+    );
     Ok(incant!(dc_row_impl(
         &dc_raw_row[..num_blocks],
         &mut blocks_row[..num_blocks],
@@ -338,6 +315,51 @@ struct DcRowParams<'a> {
     max_dc_val: i32,
     delta_dc_weight: f32,
     above_row_data: Option<(&'a [i32], &'a [i16])>,
+}
+
+impl<'a> DcRowParams<'a> {
+    fn new(
+        dc_quantval: u16,
+        dc_table: &RateTable,
+        last_dc: i16,
+        (lambda_log_scale1, lambda_log_scale2): (f32, f32),
+        delta_dc_weight: f32,
+        above_row_data: Option<(&'a [i32], &'a [i16])>,
+        max_dc_val: i32,
+    ) -> Self {
+        let lambda_dc_weight = 1.0 / (dc_quantval as f32 * dc_quantval as f32);
+        // Constant per-row lambda (norm = 0.0; see `dc_trellis_optimize_row_direct`).
+        let lambda = if lambda_log_scale2 > 0.0 {
+            let scale1 = 2.0_f32.powf(lambda_log_scale1);
+            let scale2 = 2.0_f32.powf(lambda_log_scale2);
+            scale1 / scale2
+        } else {
+            2.0_f32.powf(lambda_log_scale1 - 12.0)
+        };
+
+        // Precompute DC bit-category -> total bit cost (Huffman length + category value bits).
+        let mut rate_by_bits = [0.0f32; 16];
+        for bits in 0..16u8 {
+            let (_, code_size) = dc_table.get_code(bits);
+            let rate = if code_size > 0 {
+                bits as usize + code_size as usize
+            } else {
+                bits as usize * 2 + 1
+            };
+            rate_by_bits[bits as usize] = rate as f32;
+        }
+
+        Self {
+            q: 8 * i32::from(dc_quantval),
+            num_candidates: get_num_dc_trellis_candidates(dc_quantval),
+            lambda_dc: lambda * lambda_dc_weight,
+            rate_by_bits,
+            last_dc,
+            max_dc_val,
+            delta_dc_weight,
+            above_row_data,
+        }
+    }
 }
 
 /// Candidates rounded up to whole vectors.
@@ -971,8 +993,9 @@ mod tests {
         candidate[last_base + best_final]
     }
 
-    /// Same decisions as the scalar DP on random rows: smooth and jumpy DC,
-    /// sign changes, clamped candidates, every candidate count, vertical
+    /// The dispatched tier and the scalar tier (called directly, without
+    /// toggling SIMD process-wide) decide like the scalar DP on random rows:
+    /// smooth and jumpy DC, sign changes, clamped candidates, every candidate count, vertical
     /// weights, dyadic lambdas (exact cost ties) and missing rate codes.
     #[test]
     fn row_direct_matches_scalar() {
@@ -1045,6 +1068,28 @@ mod tests {
                 (got_dc, &got),
                 (want_dc, &want),
                 "round {round}, quant {quant}"
+            );
+            got.fill([7; 64]);
+            let got_dc = dc_row_impl_scalar(
+                archmage::ScalarToken,
+                &raw,
+                &mut got,
+                &DcRowParams::new(
+                    quant,
+                    table,
+                    last_dc,
+                    (scale1, scale2),
+                    weight,
+                    above,
+                    max_dc,
+                ),
+                &mut scratch.candidate[..len],
+                &mut scratch.backtrack[..len],
+            );
+            assert_eq!(
+                (got_dc, &got),
+                (want_dc, &want),
+                "scalar tier: round {round}, quant {quant}"
             );
         }
     }

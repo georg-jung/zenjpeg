@@ -756,6 +756,30 @@ mod tests {
         assert_eq!(check_blocks(1500), V0_9_1_OUTPUT_HASH);
     }
 
+    /// Converting the DCT inside the dispatched function changes nothing, on
+    /// the tier of this CPU or on the scalar one.
+    #[test]
+    fn dct_entry_matches_converted_input() {
+        let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
+        let (qtable, lut) = (create_qtable(), AcRateLut::new(&create_ac_table()));
+        let config = TrellisConfig::default();
+        let (lambda, mode) = (AcLambda::new(&config), config.speed_mode);
+        for round in 0..200 {
+            // Up to +-255 (DCT scale 1/64), with fractions the scaling rounds.
+            let dct: [f32; DCT_BLOCK_SIZE] =
+                core::array::from_fn(|_| (rng.below(51_001) as f32 - 25_500.0) / 100.0);
+            let mut out = [[7i16; DCT_BLOCK_SIZE]; 3];
+            let [want, dispatched, scalar] = &mut out;
+            let src = dct_f32_to_i32(&dct);
+            trellis_quantize_block_zigzag(&src, want, &qtable, &lut, &lambda, mode, 1023);
+            trellis_quantize_dct_zigzag(&dct, dispatched, &qtable, &lut, &lambda, mode, 1023);
+            let token = archmage::ScalarToken;
+            quantize_dct_impl_scalar(token, &dct, scalar, &qtable, &lut, &lambda, mode, 1023);
+            assert_eq!(out[1], out[0], "round {round}: dispatched tier");
+            assert_eq!(out[2], out[0], "round {round}: scalar tier");
+        }
+    }
+
     /// Saturated AC input (as `dct_f32_to_i32` produces from non-finite
     /// pixels) stays within the 10 candidate sizes.
     #[test]
