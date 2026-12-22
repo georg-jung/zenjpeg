@@ -32,5 +32,5 @@ pub use dc::{dc_trellis_optimize, dc_trellis_optimize_indexed, simple_quantize_b
 pub use compat::{AqCoupling, TrellisConfig, TrellisSpeedMode};
 
 // Encoder integration helpers (pub(crate) only)
-pub(crate) use hybrid::TrellisContext;
+pub(crate) use hybrid::{TrellisContext, trellis_scale};
 pub(crate) use progressive_rdo::{MAX_RDO_RAW_DCT_BYTES, TrellisRdoMode};

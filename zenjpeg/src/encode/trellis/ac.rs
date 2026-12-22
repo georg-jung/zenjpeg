@@ -10,11 +10,12 @@
 //! lanes are reduced to the first minimum in `(predecessor, candidate)` order,
 //! so the output is bit-identical to the scalar DP on every SIMD tier.
 
-use super::compat::TrellisConfig;
+use super::compat::{TrellisConfig, TrellisSpeedMode};
 use crate::foundation::consts::{DCT_BLOCK_SIZE, JPEG_NATURAL_ORDER};
 use archmage::prelude::*;
 use magetypes::simd::generic::f32x4 as GenericF32x4;
 
+use super::hybrid::dct_f32_to_i32;
 use super::rate::RateTable;
 
 /// Number of bits needed to represent the absolute value of a coefficient.
@@ -125,9 +126,34 @@ impl AcRateLut {
     }
 }
 
-/// [`trellis_quantize_block_with_max_dc`] with the rate lookup prebuilt
-/// (`TrellisContext` builds it once per encode).
-pub(crate) fn trellis_quantize_block_prepared(
+/// The per-block lambda formula with its powers of two evaluated once.
+///
+/// mozjpeg's `lambda = 2^scale1 / (2^scale2 + norm)`, or the constant
+/// `2^(scale1 - 12)` when `lambda_log_scale2` is not positive.
+#[derive(Clone, Copy)]
+pub(crate) struct AcLambda {
+    scale1: f32,
+    scale2: Option<f32>,
+}
+
+impl AcLambda {
+    pub(crate) fn new(config: &TrellisConfig) -> Self {
+        if config.lambda_log_scale2 > 0.0 {
+            Self {
+                scale1: 2.0_f32.powf(config.lambda_log_scale1),
+                scale2: Some(2.0_f32.powf(config.lambda_log_scale2)),
+            }
+        } else {
+            Self {
+                scale1: 2.0_f32.powf(config.lambda_log_scale1 - 12.0),
+                scale2: None,
+            }
+        }
+    }
+}
+
+/// [`trellis_quantize_block_with_max_dc`] with the rate lookup prebuilt.
+fn trellis_quantize_block_prepared(
     src: &[i32; DCT_BLOCK_SIZE],
     quantized: &mut [i16; DCT_BLOCK_SIZE],
     qtable: &[u16; DCT_BLOCK_SIZE],
@@ -135,20 +161,86 @@ pub(crate) fn trellis_quantize_block_prepared(
     config: &TrellisConfig,
     max_dc_val: i32,
 ) {
+    let mut zigzag = core::array::from_fn(|i| quantized[JPEG_NATURAL_ORDER[i] as usize]);
+    trellis_quantize_block_zigzag(
+        src,
+        &mut zigzag,
+        qtable,
+        lut,
+        &AcLambda::new(config),
+        config.speed_mode,
+        max_dc_val,
+    );
+    for (i, &v) in zigzag.iter().enumerate() {
+        quantized[JPEG_NATURAL_ORDER[i] as usize] = v;
+    }
+}
+
+/// Trellis quantization into zigzag order, with everything that does not
+/// depend on the block prebuilt (`TrellisContext` does that once per encode).
+///
+/// `src` and `qtable` are in natural order.
+pub(crate) fn trellis_quantize_block_zigzag(
+    src: &[i32; DCT_BLOCK_SIZE],
+    zigzag: &mut [i16; DCT_BLOCK_SIZE],
+    qtable: &[u16; DCT_BLOCK_SIZE],
+    lut: &AcRateLut,
+    lambda: &AcLambda,
+    speed_mode: TrellisSpeedMode,
+    max_dc_val: i32,
+) {
     incant!(quantize_block_impl(
-        src, quantized, qtable, lut, config, max_dc_val
+        src, zigzag, qtable, lut, lambda, speed_mode, max_dc_val
+    ));
+}
+
+/// [`trellis_quantize_block_zigzag`] for DCT coefficients at the encoder's
+/// scale (see [`trellis_scale`]).
+pub(crate) fn trellis_quantize_dct_zigzag(
+    dct: &[f32; DCT_BLOCK_SIZE],
+    zigzag: &mut [i16; DCT_BLOCK_SIZE],
+    qtable: &[u16; DCT_BLOCK_SIZE],
+    lut: &AcRateLut,
+    lambda: &AcLambda,
+    speed_mode: TrellisSpeedMode,
+    max_dc_val: i32,
+) {
+    incant!(quantize_dct_impl(
+        dct, zigzag, qtable, lut, lambda, speed_mode, max_dc_val
+    ));
+}
+
+#[magetypes(v3, neon, wasm128, scalar)]
+#[allow(clippy::too_many_arguments)]
+fn quantize_dct_impl(
+    token: Token,
+    dct: &[f32; DCT_BLOCK_SIZE],
+    zigzag: &mut [i16; DCT_BLOCK_SIZE],
+    qtable: &[u16; DCT_BLOCK_SIZE],
+    lut: &AcRateLut,
+    lambda: &AcLambda,
+    speed_mode: TrellisSpeedMode,
+    max_dc_val: i32,
+) {
+    let _ = token; // `incant!` forwards it
+    // Converted here so that the loop uses this tier's vectors.
+    let src = dct_f32_to_i32(dct);
+    incant!(quantize_block_impl(
+        &src, zigzag, qtable, lut, lambda, speed_mode, max_dc_val
     ));
 }
 
 #[magetypes(v3, neon, wasm128, scalar)]
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn quantize_block_impl(
     token: Token,
     src: &[i32; DCT_BLOCK_SIZE],
-    quantized: &mut [i16; DCT_BLOCK_SIZE],
+    zigzag: &mut [i16; DCT_BLOCK_SIZE],
     qtable: &[u16; DCT_BLOCK_SIZE],
     lut: &AcRateLut,
-    config: &TrellisConfig,
+    lambda: &AcLambda,
+    speed_mode: TrellisSpeedMode,
     max_dc_val: i32,
 ) {
     #[allow(non_camel_case_types)]
@@ -161,57 +253,70 @@ fn quantize_block_impl(
         let sign = if src[0] < 0 { -1i16 } else { 1i16 };
         let q = 8 * u32::from(qtable[0]);
         let qval = ((x + q / 2) / q).min(max_dc_val.unsigned_abs());
-        quantized[0] = (qval as i16) * sign;
+        zigzag[0] = (qval as i16) * sign;
     }
 
-    // Rounded quotients in zigzag order, divided once and clamped to the
-    // 10-bit AC range (unsigned, so they stay in range for any input).
-    let mut qvals = [0u16; DCT_BLOCK_SIZE];
-    let mut nonzero_count = 0i32;
-    for i in 1..DCT_BLOCK_SIZE {
-        let z = JPEG_NATURAL_ORDER[i] as usize;
-        let x = src[z].unsigned_abs();
-        let q = 8 * qtable[z] as u32;
-        qvals[i] = ((x + q / 2) / q).min(1023) as u16;
-        nonzero_count += i32::from(qvals[i] > 0);
+    // Coefficients that do not round to zero: `(x + 4q) / 8q > 0`. Most
+    // quotients are zero, so only these are divided, further down.
+    let mut nonzero = [0u32; DCT_BLOCK_SIZE];
+    let mut nonzero_count = 0u32;
+    for i in 0..DCT_BLOCK_SIZE {
+        nonzero[i] = u32::from(src[i].unsigned_abs() >= 4 * u32::from(qtable[i]));
+        nonzero_count += nonzero[i];
     }
+    nonzero_count -= nonzero[0];
     if nonzero_count == 0 {
         // Every AC coefficient rounds to zero, so the DP can only pick zeros.
-        quantized[1..].fill(0);
+        zigzag[1..].fill(0);
         return;
     }
 
-    // Calculate per-coefficient lambda weights: 1/q^2
+    let mut squares = [0.0f32; DCT_BLOCK_SIZE];
+    for i in 0..DCT_BLOCK_SIZE {
+        let x = src[i] as f32;
+        squares[i] = x * x;
+    }
+
+    // Calculate lambda using mozjpeg's formula (see `AcLambda`), from the
+    // block norm of the AC coefficients for adaptive lambda.
+    let lambda = match lambda.scale2 {
+        Some(scale2) => {
+            let mut norm: f32 = 0.0;
+            for &sq in &squares[1..] {
+                norm += sq;
+            }
+            norm /= 63.0;
+            lambda.scale1 / (scale2 + norm)
+        }
+        None => lambda.scale1,
+    };
+
+    // Per-coefficient lambda weights 1/q^2, and the distortion of zeroing
+    // each coefficient.
     // Note: C mozjpeg has CSF weights but mode=1 is hardcoded, which always
     // uses flat weights.
     let mut lambda_tbl = [0.0f32; DCT_BLOCK_SIZE];
+    let mut zero_dist = [0.0f32; DCT_BLOCK_SIZE];
     for i in 0..DCT_BLOCK_SIZE {
-        let q = qtable[i] as f32;
+        let q = f32::from(qtable[i]);
         lambda_tbl[i] = 1.0 / (q * q);
+        zero_dist[i] = squares[i] * lambda * lambda_tbl[i];
     }
 
-    // Calculate block norm from AC coefficients (for adaptive lambda)
-    let mut norm: f32 = 0.0;
-    for i in 1..DCT_BLOCK_SIZE {
-        let c = src[i] as f32;
-        norm += c * c;
-    }
-    norm /= 63.0;
-
-    // Calculate lambda using mozjpeg's formula
-    // lambda = 2^scale1 * lambda_base / (2^scale2 + norm)
-    // In mode 1, lambda_base = 1.0
-    let lambda = if config.lambda_log_scale2 > 0.0 {
-        let scale1 = 2.0_f32.powf(config.lambda_log_scale1);
-        let scale2 = 2.0_f32.powf(config.lambda_log_scale2);
-        scale1 / (scale2 + norm)
-    } else {
-        2.0_f32.powf(config.lambda_log_scale1 - 12.0)
-    };
-
-    // Running sum of the distortion of zeroing coefficients 1..=i.
+    // In zigzag order: the running sum of the distortion of zeroing
+    // coefficients 1..=i, and the coefficients that do not round to zero.
+    let mut zero_dist_sums = [0.0f32; DCT_BLOCK_SIZE];
     let mut zero_dist_sum = 0.0f32;
-    let mut run_start = [0usize; DCT_BLOCK_SIZE];
+    let mut pending = 0u64;
+    for i in 1..DCT_BLOCK_SIZE {
+        let z = JPEG_NATURAL_ORDER[i] as usize % DCT_BLOCK_SIZE;
+        zero_dist_sum += zero_dist[z];
+        zero_dist_sums[i] = zero_dist_sum;
+        pending |= u64::from(nonzero[z]) << i;
+    }
+
+    // Predecessor of each coefficient that the DP keeps.
+    let mut run_start = [0u8; DCT_BLOCK_SIZE];
     // Valid predecessors as structure-of-arrays slots, ascending by position:
     // position, zero-distortion sum and accumulated cost. Slot 0 is j = 0
     // (after DC) with sum and cost 0.0, exactly the scalar DP's values for
@@ -224,6 +329,7 @@ fn quantize_block_impl(
     let mut n_slots = 1usize;
     let mut first_slot = 0usize;
     let lane_offset = f32x4::from_array_t(token, [0.0, 16.0, 32.0, 48.0]);
+    let one = f32x4::splat_t(token, 1.0);
 
     // ===== Speed Optimization: Adaptive Search Limiting =====
     //
@@ -233,33 +339,28 @@ fn quantize_block_impl(
     //
     // Only significant for Q80-100 on noisy images; at lower quality most
     // blocks have few non-zero coefficients anyway.
-    let (max_lookback, max_candidates) = config.speed_mode.get_limits(nonzero_count);
+    let (max_lookback, max_candidates) = speed_mode.get_limits(nonzero_count as i32);
 
-    // Process AC coefficients in zigzag order (positions 1 to 63)
-    for i in 1..DCT_BLOCK_SIZE {
-        let z = JPEG_NATURAL_ORDER[i] as usize;
+    // Process the AC coefficients that do not round to zero in zigzag order;
+    // the others have no choice to make.
+    while pending != 0 {
+        let i = pending.trailing_zeros() as usize % DCT_BLOCK_SIZE;
+        pending &= pending - 1;
+        let z = JPEG_NATURAL_ORDER[i] as usize % DCT_BLOCK_SIZE;
         let x = src[z].unsigned_abs();
         let sign = if src[z] < 0 { -1i16 } else { 1i16 };
-        let q = 8 * qtable[z] as i32;
-
-        // Distortion from zeroing this coefficient
-        let zero_dist_prev = zero_dist_sum;
-        zero_dist_sum += (x as f32).powi(2) * lambda * lambda_tbl[z];
-
-        let qval = qvals[i] as i32;
-        if qval == 0 {
-            // Coefficient rounds to zero - no choice needed
-            quantized[z] = 0;
-            run_start[i] = i - 1;
-            continue;
-        }
+        let q = 8 * i32::from(qtable[z]);
+        // Rounded quotient, clamped to the 10-bit AC range (unsigned, so it
+        // stays in range for any input).
+        let qval = ((x + q as u32 / 2) / q as u32).min(1023) as i32;
+        let zero_dist_prev = zero_dist_sums[i - 1];
 
         // Generate candidate quantized values
         // Candidates are: 1, 3, 7, 15, ..., (2^k - 1), and the rounded value
         let num_candidates = (jpeg_nbits(qval as i16) as usize).min(max_candidates);
-        let mut candidates = [(0i32, 0u8, 0.0f32); 16]; // (value, bits, distortion)
+        let mut candidates = [(0i32, 0.0f32); 10]; // (value, distortion)
 
-        for k in 0..num_candidates {
+        for (k, c) in candidates[..num_candidates].iter_mut().enumerate() {
             let candidate_val = if k < num_candidates - 1 {
                 (2 << k) - 1 // 1, 3, 7, 15, ...
             } else {
@@ -268,7 +369,7 @@ fn quantize_block_impl(
             // Distortion: squared error between dequantized and original
             let delta = i64::from(candidate_val * q) - i64::from(x);
             let dist = (delta as f32).powi(2) * lambda * lambda_tbl[z];
-            candidates[k] = (candidate_val, (k + 1) as u8, dist);
+            *c = (candidate_val, dist);
         }
 
         // Limit lookback for high-entropy blocks (speed optimization).
@@ -295,17 +396,18 @@ fn quantize_block_impl(
             };
             let idx = [lane(0), lane(1), lane(2), lane(3)];
             // Lane l holds slot a + l; candidate k is index (a + l) * 16 + k.
-            let ak_base = lane_offset + f32x4::splat_t(token, (a * 16) as f32);
+            let mut ak = lane_offset + f32x4::splat_t(token, (a * 16) as f32);
             for k in 0..num_candidates {
                 let row = &lut.rev[k];
                 // Plain indexing: LLVM may leave `array::map` uninlined.
                 let r = [row[idx[0]], row[idx[1]], row[idx[2]], row[idx[3]]];
                 let rate = f32x4::from_array_t(token, r);
                 let cost =
-                    ((rate + f32x4::splat_t(token, candidates[k].2)) + zero_run_dist) + prev_cost;
+                    ((rate + f32x4::splat_t(token, candidates[k].1)) + zero_run_dist) + prev_cost;
                 let better = cost.simd_lt(best);
                 best = f32x4::blend(better, cost, best);
-                best_ak = f32x4::blend(better, ak_base + f32x4::splat_t(token, k as f32), best_ak);
+                best_ak = f32x4::blend(better, ak, best_ak);
+                ak += one;
             }
             a += 4;
         }
@@ -323,14 +425,14 @@ fn quantize_block_impl(
         if best_cost < f32::MAX {
             let ak = best_index as usize;
             let (slot, k) = (ak / 16, ak % 16);
-            quantized[z] = (candidates[k].0 as i16) * sign;
-            run_start[i] = slot_pos[slot] as usize;
+            zigzag[i] = (candidates[k].0 as i16) * sign;
+            run_start[i] = slot_pos[slot];
         }
         // else: no transition beat f32::MAX; like the scalar DP, leave
-        // quantized[z] and run_start[i] untouched.
-        if quantized[z] != 0 {
+        // zigzag[i] and run_start[i] untouched.
+        if zigzag[i] != 0 {
             slot_pos[n_slots] = i as u8;
-            slot_zd[n_slots] = zero_dist_sum;
+            slot_zd[n_slots] = zero_dist_sums[i];
             slot_cost[n_slots] = best_cost;
             n_slots += 1;
         }
@@ -354,25 +456,20 @@ fn quantize_block_impl(
         }
     }
 
-    // Zero out coefficients after optimal ending and those in runs
-    let mut i = DCT_BLOCK_SIZE - 1;
-    while i >= 1 {
-        while i > last_coeff_idx {
-            let z = JPEG_NATURAL_ORDER[i] as usize;
-            quantized[z] = 0;
-            i -= 1;
-        }
-        if i >= 1 {
-            last_coeff_idx = run_start[i];
-            i -= 1;
-        }
+    // Keep the coefficients on the optimal path and zero all others.
+    let mut kept = 1u64;
+    while last_coeff_idx > 0 {
+        kept |= 1 << last_coeff_idx;
+        last_coeff_idx = run_start[last_coeff_idx] as usize % DCT_BLOCK_SIZE;
+    }
+    for (i, v) in zigzag.iter_mut().enumerate() {
+        *v &= -((kept >> i & 1) as i16);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encode::trellis::TrellisSpeedMode;
 
     fn create_ac_table() -> RateTable {
         RateTable::standard_luma_ac()
@@ -629,7 +726,20 @@ mod tests {
             let stale: [i16; DCT_BLOCK_SIZE] = core::array::from_fn(|_| rng.below(5) as i16 - 2);
             let (mut a, mut b) = (stale, stale);
             trellis_quantize_block_prepared(&src, &mut a, qt, lut, &cfg, max_dc);
-            quantize_block_impl_scalar(archmage::ScalarToken, &src, &mut b, qt, lut, &cfg, max_dc);
+            let mut zigzag = core::array::from_fn(|i| b[JPEG_NATURAL_ORDER[i] as usize]);
+            quantize_block_impl_scalar(
+                archmage::ScalarToken,
+                &src,
+                &mut zigzag,
+                qt,
+                lut,
+                &AcLambda::new(&cfg),
+                cfg.speed_mode,
+                max_dc,
+            );
+            for (i, &v) in zigzag.iter().enumerate() {
+                b[JPEG_NATURAL_ORDER[i] as usize] = v;
+            }
             assert_eq!(a, b, "round {round}: scalar tier differs, block {src:?}");
             for byte in a.iter().flat_map(|v| v.to_le_bytes()) {
                 hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
@@ -644,6 +754,30 @@ mod tests {
     #[test]
     fn matches_v0_9_1() {
         assert_eq!(check_blocks(1500), V0_9_1_OUTPUT_HASH);
+    }
+
+    /// Converting the DCT inside the dispatched function changes nothing, on
+    /// the tier of this CPU or on the scalar one.
+    #[test]
+    fn dct_entry_matches_converted_input() {
+        let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
+        let (qtable, lut) = (create_qtable(), AcRateLut::new(&create_ac_table()));
+        let config = TrellisConfig::default();
+        let (lambda, mode) = (AcLambda::new(&config), config.speed_mode);
+        for round in 0..200 {
+            // Up to +-255 (DCT scale 1/64), with fractions the scaling rounds.
+            let dct: [f32; DCT_BLOCK_SIZE] =
+                core::array::from_fn(|_| (rng.below(51_001) as f32 - 25_500.0) / 100.0);
+            let mut out = [[7i16; DCT_BLOCK_SIZE]; 3];
+            let [want, dispatched, scalar] = &mut out;
+            let src = dct_f32_to_i32(&dct);
+            trellis_quantize_block_zigzag(&src, want, &qtable, &lut, &lambda, mode, 1023);
+            trellis_quantize_dct_zigzag(&dct, dispatched, &qtable, &lut, &lambda, mode, 1023);
+            let token = archmage::ScalarToken;
+            quantize_dct_impl_scalar(token, &dct, scalar, &qtable, &lut, &lambda, mode, 1023);
+            assert_eq!(out[1], out[0], "round {round}: dispatched tier");
+            assert_eq!(out[2], out[0], "round {round}: scalar tier");
+        }
     }
 
     /// Saturated AC input (as `dct_f32_to_i32` produces from non-finite

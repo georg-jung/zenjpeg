@@ -12,6 +12,7 @@ use super::encoder_types::ScanStrategy;
 use super::encoder_types::TinyFileMode;
 use super::layout::LayoutParams;
 use super::streaming::StreamingEncoder;
+use super::trellis::{MAX_RDO_RAW_DCT_BYTES, TrellisRdoMode};
 use crate::error::Result;
 use crate::types::{JpegMode, PixelFormat, Subsampling};
 
@@ -463,7 +464,7 @@ impl StreamingEncoderBuilder {
     /// Whether 5-pt AQ spatial smoothing adds one extra iMCU strip of lookahead
     /// (3 pending strips instead of 2 on 4:4:4 YCbCr color with `AqMode::Zen`).
     pub(crate) fn has_extra_aq_lookahead(&self) -> bool {
-        self.aq_enabled
+        self.computes_aq()
             && self.aq_mode == super::encoder_types::AqMode::Zen
             && !self.use_xyb
             && !self.use_qybr
@@ -471,6 +472,61 @@ impl StreamingEncoderBuilder {
             && !self.pixel_format.is_grayscale()
             && !self.gray_output
             && self.subsampling == Subsampling::S444
+    }
+
+    /// The post-strip trellis RDO this encode runs. It needs buffered mode, an
+    /// enabled trellis and retained raw DCT within `MAX_RDO_RAW_DCT_BYTES`;
+    /// `Legacy` is the single-pass trellis (or none).
+    pub(crate) fn active_trellis_rdo(&self) -> TrellisRdoMode {
+        if self.streams_output()
+            || self.trellis_rdo == TrellisRdoMode::Legacy
+            || !self.trellis.is_some_and(|t| t.is_enabled())
+        {
+            return TrellisRdoMode::Legacy;
+        }
+        let lp = LayoutParams::new_full(
+            self.width as usize,
+            self.height as usize,
+            self.subsampling,
+            self.use_xyb,
+            self.xyb_subsampling,
+            self.use_qybr,
+            self.qybr_subsampling,
+        );
+        let mut raw_blocks = lp.total_y_blocks;
+        if !self.pixel_format.is_grayscale() && !self.gray_output {
+            raw_blocks += lp.total_c_blocks
+                + if lp.has_c2_plane() {
+                    lp.b_blocks_w * lp.b_blocks_h
+                } else {
+                    lp.total_c_blocks
+                };
+        }
+        let raw_bytes = raw_blocks.saturating_mul(core::mem::size_of::<[i16; 64]>());
+        if raw_bytes <= MAX_RDO_RAW_DCT_BYTES {
+            self.trellis_rdo
+        } else {
+            TrellisRdoMode::Legacy
+        }
+    }
+
+    /// Whether the encode reads AQ strengths, so they have to be computed. The
+    /// single-pass trellis reads them only through an active `AqCoupling`.
+    ///
+    /// Streaming encodes always compute them: the AQ lookahead decides how many
+    /// rows are left for the DC trellis at the end, so skipping it would change
+    /// their output. So do `__diagnostics` builds, because a capture that is
+    /// installed after construction reports the strengths.
+    pub(crate) fn computes_aq(&self) -> bool {
+        #[cfg(feature = "__diagnostics")]
+        let ignored = false;
+        #[cfg(not(feature = "__diagnostics"))]
+        let ignored = !self.streams_output()
+            && self
+                .trellis
+                .is_some_and(|t| t.is_enabled() && !t.aq_coupling.is_active())
+            && self.active_trellis_rdo() == TrellisRdoMode::Legacy;
+        self.aq_enabled && !ignored
     }
 
     pub(crate) fn streams_output(&self) -> bool {
@@ -738,6 +794,63 @@ impl StreamingEncoderBuilder {
 
         // Add 5% allocator overhead ceiling
         subtotal + subtotal / 20
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(feature = "__diagnostics"))]
+mod tests {
+    use super::*;
+    use crate::encode::trellis::{AqCoupling, TrellisConfig};
+
+    /// AQ is computed exactly when something reads it: not for the single-pass
+    /// trellis with its lambda uncoupled, which is also what the post-strip RDO
+    /// falls back to above its raw-DCT cap.
+    #[test]
+    fn computes_aq_only_when_it_is_read() {
+        let coupled = TrellisConfig::default().aq_coupling(AqCoupling {
+            scale: -4.0,
+            ..AqCoupling::OFF
+        });
+        let encode = |w, h| {
+            StreamingEncoderBuilder::new(w, h)
+                .progressive(true)
+                .huffman(HuffmanStrategy::Optimize)
+        };
+        let rdo = |b: StreamingEncoderBuilder| {
+            b.trellis(TrellisConfig::default())
+                .trellis_rdo(TrellisRdoMode::EmpiricalFast)
+        };
+
+        assert!(encode(64, 64).computes_aq(), "no trellis");
+        assert!(!encode(64, 64).aq_enabled(false).computes_aq());
+        assert!(
+            !encode(64, 64)
+                .trellis(TrellisConfig::default())
+                .computes_aq()
+        );
+        assert!(encode(64, 64).trellis(coupled).computes_aq());
+        assert!(
+            encode(64, 64)
+                .trellis(TrellisConfig::disabled())
+                .computes_aq()
+        );
+        assert!(
+            StreamingEncoderBuilder::new(64, 64)
+                .progressive(false)
+                .huffman(HuffmanStrategy::Fixed)
+                .trellis(TrellisConfig::default())
+                .computes_aq(),
+            "streaming"
+        );
+
+        assert!(rdo(encode(64, 64)).computes_aq());
+        assert!(rdo(encode(6000, 4000).subsampling(Subsampling::S420)).computes_aq());
+        assert!(!rdo(encode(6000, 4000)).computes_aq(), "above the RDO cap");
+        assert!(
+            rdo(encode(6000, 4000)).trellis(coupled).computes_aq(),
+            "above the RDO cap, coupled"
+        );
     }
 }
 

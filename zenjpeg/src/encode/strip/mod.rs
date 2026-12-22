@@ -60,8 +60,7 @@ use crate::types::{PixelFormat, Subsampling};
 
 // Trellis quantization support
 use crate::encode::trellis::TrellisConfig;
-use crate::encode::trellis::TrellisContext;
-use crate::foundation::consts::JPEG_ZIGZAG_ORDER;
+use crate::encode::trellis::{TrellisContext, trellis_scale};
 
 /// Quantization context: groups all quantization tables and bias parameters.
 ///
@@ -450,7 +449,7 @@ fn quantize_chroma_blocks(
             dc_raw.reserve(pending.len());
             for dct in pending {
                 let row0: [f32; 8] = dct.rows[0];
-                dc_raw.push((row0[0] * 64.0).round() as i32);
+                dc_raw.push(trellis_scale(row0[0]));
             }
         }
 
@@ -475,19 +474,13 @@ fn quantize_chroma_blocks(
                     let y_by = (chroma_by * y_blocks_h) / blocks_v;
                     let global_aq_idx = y_by * y_blocks_w + y_bx.min(y_blocks_w.saturating_sub(1));
                     let aq_strength = all_aq_strengths.get(global_aq_idx).copied().unwrap_or(0.08);
-                    let dct_arr = dct.to_array();
-                    let natural = ctx.quantize_block_with_max_dc(
-                        &dct_arr,
+                    *dst = ctx.quantize_block_zigzag(
+                        bytemuck::cast_ref(&dct.rows),
                         quant_values,
                         aq_strength,
                         is_luma,
                         max_dc_val,
                     );
-                    let mut result = [0i16; DCT_BLOCK_SIZE];
-                    for j in 0..DCT_BLOCK_SIZE {
-                        result[JPEG_ZIGZAG_ORDER[j] as usize] = natural[j];
-                    }
-                    *dst = result;
                 }
             });
         return;
@@ -497,7 +490,7 @@ fn quantize_chroma_blocks(
         // Store raw DC if DC trellis is enabled (scaled by 64 for trellis compatibility)
         if let Some(dc_raw) = dc_raw_output.as_deref_mut() {
             let row0: [f32; 8] = dct.rows[0];
-            let dc_val = (row0[0] * 64.0).round() as i32;
+            let dc_val = trellis_scale(row0[0]);
             dc_raw.push(dc_val);
         }
 
@@ -513,19 +506,13 @@ fn quantize_chroma_blocks(
             0.08 // C++ mean fallback
         };
         let zigzag = if use_trellis {
-            let dct_arr = dct.to_array();
-            let natural = trellis_ctx.unwrap().quantize_block_with_max_dc(
-                &dct_arr,
+            trellis_ctx.unwrap().quantize_block_zigzag(
+                bytemuck::cast_ref(&dct.rows),
                 quant_values,
                 aq_strength,
                 is_luma,
                 max_dc_val,
-            );
-            let mut result = [0i16; DCT_BLOCK_SIZE];
-            for j in 0..DCT_BLOCK_SIZE {
-                result[JPEG_ZIGZAG_ORDER[j] as usize] = natural[j];
-            }
-            result
+            )
         } else {
             quant_simd.quantize_with_zero_bias_zigzag(dct, zero_bias_simd, aq_strength)
         };
@@ -2246,7 +2233,7 @@ impl StripProcessor {
                         self.y_dc_raw.reserve(pending_y.len());
                         for dct in pending_y {
                             let row0: [f32; 8] = dct.rows[0];
-                            self.y_dc_raw.push((row0[0] * 64.0).round() as i32);
+                            self.y_dc_raw.push(trellis_scale(row0[0]));
                         }
                     }
                     self.all_aq_strengths.reserve(pending_y.len());
@@ -2269,19 +2256,13 @@ impl StripProcessor {
                             for (offset, dst) in out_chunk.iter_mut().enumerate() {
                                 let i = base_i + offset;
                                 let aq_strength = aq_strengths.get(i).copied().unwrap_or(0.08);
-                                let dct_arr = pending_y[i].to_array();
-                                let natural = ctx.quantize_block_with_max_dc(
-                                    &dct_arr,
+                                *dst = ctx.quantize_block_zigzag(
+                                    bytemuck::cast_ref(&pending_y[i].rows),
                                     qvals,
                                     aq_strength,
                                     y_is_luma,
                                     max_dc_val,
                                 );
-                                let mut result = [0i16; DCT_BLOCK_SIZE];
-                                for j in 0..DCT_BLOCK_SIZE {
-                                    result[JPEG_ZIGZAG_ORDER[j] as usize] = natural[j];
-                                }
-                                *dst = result;
                             }
                         },
                     );
@@ -2296,29 +2277,18 @@ impl StripProcessor {
                     // Store raw DC if DC trellis is enabled (scaled by 64 for trellis compatibility)
                     if store_dc_raw {
                         let row0: [f32; 8] = dct.rows[0];
-                        let dc_raw = (row0[0] * 64.0).round() as i32;
+                        let dc_raw = trellis_scale(row0[0]);
                         self.y_dc_raw.push(dc_raw);
                     }
                     let zigzag = if use_trellis {
-                        // Trellis path: convert to array, quantize with R-D, apply zigzag
-                        let dct_arr = dct.to_array();
-                        let natural = self
-                            .trellis_ctx
-                            .as_ref()
-                            .unwrap()
-                            .quantize_block_with_max_dc(
-                                &dct_arr,
-                                &quant.y_quant.values,
-                                aq_strength,
-                                y_is_luma,
-                                max_dc_val,
-                            );
-                        // Apply zigzag reordering
-                        let mut result = [0i16; DCT_BLOCK_SIZE];
-                        for j in 0..DCT_BLOCK_SIZE {
-                            result[JPEG_ZIGZAG_ORDER[j] as usize] = natural[j];
-                        }
-                        result
+                        // Trellis path: quantize with R-D into zigzag order
+                        self.trellis_ctx.as_ref().unwrap().quantize_block_zigzag(
+                            bytemuck::cast_ref(&dct.rows),
+                            &quant.y_quant.values,
+                            aq_strength,
+                            y_is_luma,
+                            max_dc_val,
+                        )
                     } else {
                         // Fast SIMD path: fused quantization + zigzag reorder
                         quant.y_quant_simd.quantize_with_zero_bias_zigzag(
