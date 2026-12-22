@@ -2370,9 +2370,16 @@ struct SaBlockPrep {
     ws: [f32; DCT_BLOCK_SIZE],
     d0: [f32; DCT_BLOCK_SIZE],
     ref_est: [f32; 8],
+    /// Bit `i` of `ge[a]` is set iff `qvals[i] >= 1 << a` (`qvals` <= 1023).
+    ge: [u64; 10],
 }
 
 impl SaBlockPrep {
+    /// Positions with `qvals >= 1 << al`.
+    fn ge_mask(&self, al: u8) -> u64 {
+        self.ge.get(al as usize).copied().unwrap_or(0)
+    }
+
     #[inline]
     fn best_below(&self, i: usize, al_bound: u8) -> f32 {
         let d0 = self.d0[i];
@@ -2474,6 +2481,7 @@ fn quantize_plane_progressive_trellis(
                     ws: [0.0; DCT_BLOCK_SIZE],
                     d0: [0.0; DCT_BLOCK_SIZE],
                     ref_est,
+                    ge: [0; 10],
                 };
                 for i in 1..DCT_BLOCK_SIZE {
                     let z = JPEG_NATURAL_ORDER[i] as usize;
@@ -2492,7 +2500,11 @@ fn quantize_plane_progressive_trellis(
                         p.qs[i] = q;
                         p.qvals[i] = qv;
                         p.ws[i] = w;
+                        p.ge[qv.ilog2() as usize] |= 1 << i;
                     }
+                }
+                for a in (0..9).rev() {
+                    p.ge[a] |= p.ge[a + 1];
                 }
                 Some(p)
             } else {
@@ -2523,8 +2535,13 @@ fn quantize_plane_progressive_trellis(
             // Stage 2: All refinement scans (descending al, operating directly on each
             // refinement scan's exact [ss..=se] range)
             if let Some(ref p) = prep {
+                // Bit `i` set iff zigzag position `i` is already nonzero.
+                let mut nz = 0u64;
+                for i in 1..DCT_BLOCK_SIZE {
+                    nz |= ((natural[JPEG_NATURAL_ORDER[i] as usize] != 0) as u64) << i;
+                }
                 for (ref_scan, rates) in model.refine_scans.iter().zip(&refine_rates) {
-                    trellis_band_sa_refine(p, &mut natural, ref_scan, rates);
+                    trellis_band_sa_refine(p, &mut natural, &mut nz, ref_scan, rates);
                 }
             }
 
@@ -2563,14 +2580,8 @@ fn trellis_band_sa_first(
     let shift_init = al_init as u32;
     let mask_lo = (1i32 << shift_init) - 1;
 
-    let mut nz_init = 0i32;
-    let mut last_nz = 0usize;
-    for i in ss..=se {
-        if (p.qvals[i] >> shift_init) > 0 {
-            nz_init += 1;
-            last_nz = i;
-        }
-    }
+    let eligible = band_mask(ss, se) & p.ge_mask(al_init);
+    let nz_init = eligible.count_ones() as i32;
     if nz_init == 0 {
         for i in ss..=se {
             quantized[JPEG_NATURAL_ORDER[i] as usize] = 0;
@@ -2578,6 +2589,7 @@ fn trellis_band_sa_first(
         return;
     }
 
+    let last_nz = eligible.ilog2() as usize;
     let (max_lookback, max_candidates) = speed_mode.get_limits(nz_init);
     let anchor = ss - 1;
     let mut acc_skip = [0.0f32; DCT_BLOCK_SIZE];
@@ -2685,6 +2697,11 @@ fn trellis_band_sa_first(
     }
 }
 
+/// Bits `ss..=se` (zigzag positions of a spectral band).
+fn band_mask(ss: usize, se: usize) -> u64 {
+    (u64::MAX >> (63 - se)) & (u64::MAX << ss)
+}
+
 /// Rate of a newly significant coefficient in a refinement scan, by the
 /// length of the zero run before it: Huffman code, ZRLs, sign bit and the
 /// `al` lower refinement bits it sends later; +inf where a code is missing.
@@ -2704,6 +2721,7 @@ fn refine_rate_table(scan: &ProgScanRate) -> [f32; DCT_BLOCK_SIZE] {
 fn trellis_band_sa_refine(
     p: &SaBlockPrep,
     quantized: &mut [i16; DCT_BLOCK_SIZE],
+    nz: &mut u64,
     ref_scan: &ProgScanRate,
     rates: &[f32; DCT_BLOCK_SIZE],
 ) {
@@ -2713,37 +2731,33 @@ fn trellis_band_sa_refine(
     let lo_val = 1i32 << al;
     let hi_val = (2i32 << al) - 1;
 
-    // Band positions still zero after the earlier scans, in order.
-    let mut rem = [0u8; DCT_BLOCK_SIZE];
-    let mut n_rem = 0usize;
-    let mut last_nz_idx = 0usize;
-    for i in ss..=se {
-        let z = JPEG_NATURAL_ORDER[i] as usize;
-        if quantized[z] == 0 {
-            rem[n_rem] = i as u8;
-            n_rem += 1;
-            if p.qvals[i] >= lo_val {
-                last_nz_idx = n_rem;
-            }
-        }
-    }
-    if last_nz_idx == 0 {
+    // Band positions still zero after the earlier scans, in order, up to the
+    // last one that can become significant at `al`.
+    let zeros = band_mask(ss, se) & !*nz;
+    let eligible = zeros & p.ge_mask(al);
+    if eligible == 0 {
         return;
     }
+    let upto = zeros & (u64::MAX >> eligible.leading_zeros());
+    let n_rem = zeros.count_ones() as usize;
+    let last_nz_idx = upto.count_ones() as usize;
 
     let mut acc_skip = [0.0f32; DCT_BLOCK_SIZE + 1];
     // Predecessors in ascending order: the start (idx 0) and every coded
     // coefficient, with its idx, cost, cost minus skip sum, the predecessor
-    // it extends, and its value.
+    // it extends, its value and its position.
     let mut act_idx = [0u8; DCT_BLOCK_SIZE + 1];
     let mut act_cost = [0.0f32; DCT_BLOCK_SIZE + 1];
     let mut act_eff = [0.0f32; DCT_BLOCK_SIZE + 1];
     let mut act_prev = [0u8; DCT_BLOCK_SIZE + 1];
     let mut act_val = [0i16; DCT_BLOCK_SIZE + 1];
+    let mut act_pos = [0u8; DCT_BLOCK_SIZE + 1];
     let mut n_active = 1usize;
 
+    let mut bits = upto;
     for idx in 1..=last_nz_idx {
-        let i = rem[idx - 1] as usize;
+        let i = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
         let prev_skip = acc_skip[idx - 1];
         let skip_i = if al == 0 {
             p.d0[i]
@@ -2779,6 +2793,7 @@ fn trellis_band_sa_refine(
             act_eff[n_active] = total - acc_skip[idx];
             act_prev[n_active] = best_a as u8;
             act_val[n_active] = (cand_abs as i16) * p.signs[i];
+            act_pos[n_active] = i as u8;
             n_active += 1;
         }
     }
@@ -2800,8 +2815,9 @@ fn trellis_band_sa_refine(
 
     let mut a = last_a;
     while a > 0 {
-        let i = rem[act_idx[a] as usize - 1] as usize;
+        let i = act_pos[a] as usize;
         quantized[JPEG_NATURAL_ORDER[i] as usize] = act_val[a];
+        *nz |= 1 << i;
         a = act_prev[a] as usize;
     }
 }

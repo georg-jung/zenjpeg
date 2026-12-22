@@ -7,6 +7,7 @@ All notable changes to zenjpeg are documented here. Earlier history
 
 ## [Unreleased]
 
+- Sped up the successive-approximation trellis of HybridProgressive encodes (the default) by tracking candidate positions with bitmasks across scans: ~5-13% faster default encodes, byte-identical output.
 - Fixed float-target scanline readers (`OutputTarget::*F32*`) on several entry points:
   - `read_rows_components16` on a rotated reader panicked on valid files; it now returns `UnsupportedFeature`, as the integer reader does.
   - `read_rows_components16`, `read_rows_cmyk16` and `read_rows_ycbcr_native_i16` after float rows silently skipped rows; they now refuse the switch, as the other reads do.
