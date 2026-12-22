@@ -518,8 +518,10 @@ impl StreamingEncoderBuilder {
     /// their output. So do `__diagnostics` builds, because a capture that is
     /// installed after construction reports the strengths.
     pub(crate) fn computes_aq(&self) -> bool {
-        let ignored = !cfg!(feature = "__diagnostics")
-            && !self.streams_output()
+        #[cfg(feature = "__diagnostics")]
+        let ignored = false;
+        #[cfg(not(feature = "__diagnostics"))]
+        let ignored = !self.streams_output()
             && self
                 .trellis
                 .is_some_and(|t| t.is_enabled() && !t.aq_coupling.is_active())
@@ -828,6 +830,11 @@ mod tests {
                 .computes_aq()
         );
         assert!(encode(64, 64).trellis(coupled).computes_aq());
+        assert!(
+            encode(64, 64)
+                .trellis(TrellisConfig::disabled())
+                .computes_aq()
+        );
         assert!(
             StreamingEncoderBuilder::new(64, 64)
                 .progressive(false)

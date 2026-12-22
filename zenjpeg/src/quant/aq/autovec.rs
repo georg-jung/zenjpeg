@@ -60,11 +60,10 @@ const GAMMA_OFFSET: f32 = MATCH_GAMMA_OFFSET / K_INPUT_SCALING;
 /// `fmaf` call per value there; only the test-only `__precise-fma` keeps it.
 #[inline(always)]
 fn mul_add(a: f32, b: f32, c: f32) -> f32 {
-    if cfg!(all(target_arch = "wasm32", not(feature = "__precise-fma"))) {
-        a * b + c
-    } else {
-        a.mul_add(b, c)
-    }
+    #[cfg(all(target_arch = "wasm32", not(feature = "__precise-fma")))]
+    return a * b + c;
+    #[cfg(not(all(target_arch = "wasm32", not(feature = "__precise-fma"))))]
+    return a.mul_add(b, c);
 }
 
 /// Ratio of derivatives - non-inverted version.
@@ -587,6 +586,15 @@ pub fn compute_fuzzy_erosion_blocks_autovec(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Samples outside the nominal range count as black, as with `f32::max`.
+    #[test]
+    fn ratio_of_derivatives_clamps_negative_and_nan() {
+        let black = ratio_of_derivatives(0.0);
+        assert_eq!(ratio_of_derivatives(-5.0), black);
+        assert_eq!(ratio_of_derivatives(f32::NAN), black);
+        assert_ne!(ratio_of_derivatives(5.0), black);
+    }
 
     #[test]
     fn test_pre_erosion_row_autovec_matches_reference() {

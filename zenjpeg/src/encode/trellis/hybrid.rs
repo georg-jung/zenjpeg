@@ -495,6 +495,36 @@ mod tests {
         assert_ne!(outputs[0], outputs[1]);
     }
 
+    /// With an active coupling the block's own lambda applies, not the
+    /// prebuilt one.
+    #[test]
+    fn coupled_context_matches_standalone_trellis() {
+        let cfg = TrellisConfig {
+            aq_coupling: AqCoupling {
+                scale: -4.0,
+                ..AqCoupling::OFF
+            },
+            ..TrellisConfig::default()
+        };
+        let ctx = TrellisContext::new(cfg);
+        let qtable: [u16; DCT_BLOCK_SIZE] = core::array::from_fn(|i| 2 + (i % 13) as u16);
+        let dct: [f32; DCT_BLOCK_SIZE] =
+            core::array::from_fn(|i| ((i * 37) % 23) as f32 * 3.0 - 33.0);
+        let outputs = [0.0, 0.5].map(|aq| {
+            let mut want = [0i16; DCT_BLOCK_SIZE];
+            trellis_quantize_block(
+                &dct_f32_to_i32(&dct),
+                &mut want,
+                &qtable,
+                &RateTable::standard_luma_ac(),
+                &ctx.block_config(aq, false),
+            );
+            assert_eq!(ctx.quantize_block(&dct, &qtable, aq, true), want);
+            want
+        });
+        assert_ne!(outputs[0], outputs[1], "the strength changes the block");
+    }
+
     #[test]
     fn inactive_coupling_returns_config_verbatim() {
         let cfg = TrellisConfig {

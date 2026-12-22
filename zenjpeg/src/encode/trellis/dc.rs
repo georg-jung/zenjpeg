@@ -379,8 +379,7 @@ fn dc_row_impl(
         let x = raw_dc.abs();
         let sign = if raw_dc < 0 { -1i16 } else { 1i16 };
         let qval = (x + p.q / 2) / p.q;
-        let consecutive =
-            qval - half_candidates >= -p.max_dc_val && qval + half_candidates <= p.max_dc_val;
+        let consecutive = qval.unsigned_abs() + half_candidates as u32 <= p.max_dc_val as u32;
 
         let mut cand = [0i16; DC_TRELLIS_MAX_CANDIDATES];
         let mut dist = [0.0f32; DC_LANES];
@@ -506,6 +505,12 @@ pub fn simple_quantize_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scratch_reports_failed_allocations() {
+        let len = usize::MAX / core::mem::size_of::<[i16; DC_TRELLIS_MAX_CANDIDATES]>();
+        assert!(DcTrellisScratch::new().ensure_len(len).is_err());
+    }
 
     fn create_dc_table() -> RateTable {
         RateTable::standard_luma_dc()

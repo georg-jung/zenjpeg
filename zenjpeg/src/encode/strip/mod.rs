@@ -2488,7 +2488,7 @@ impl StripProcessor {
             let aq_strength = aq_strengths.get(i).copied().unwrap_or(0.08);
 
             if store_dc_raw {
-                let dc_raw = trellis_scale(dct.rows[0][0]);
+                let dc_raw = (dct.rows[0][0] * 64.0).round() as i32;
                 y_dc_raw.push(dc_raw);
             }
 
